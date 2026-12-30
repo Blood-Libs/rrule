@@ -69,9 +69,24 @@ pub fn RRule.parse(s: str) -> RRule fails { RRuleError } {
 }
 
 /// Unfolds RFC 5545 §3.1 folded lines (`CRLF SPACE`, `CRLF TAB`, `LF SPACE`, `LF TAB`).
+/// Fast-paths unfolded inputs without allocating or copying byte-by-byte.
 priv fn unfold_ical_lines(input: str) -> str {
     let bytes: [u8] = input
     let n: u64 = bytes.len()
+    let scan: u64 = 0u64
+    let has_fold: bool = false
+    while scan < n {
+        let nl: u64 = std.bytes.find_byte(bytes, scan, n, '\n')
+        if nl >= n { break }
+        if nl + 1u64 < n && (bytes[nl + 1u64] == ' ' || bytes[nl + 1u64] == '\t') {
+            has_fold = true
+            break
+        }
+        scan = nl + 1u64
+    }
+    if !has_fold {
+        return input.clone()
+    }
     let out = std.bytes.Bytes.with_capacity(n)
     let i: u64 = 0u64
     while i < n {
@@ -89,15 +104,41 @@ priv fn unfold_ical_lines(input: str) -> str {
     std.text.from_utf8_lossy(out.view_of())
 }
 
+@inline
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn trim_byte_bounds(bytes: [u8], lo: u64, hi: u64) -> (u64, u64) {
+    let s: u64 = lo
+    let e: u64 = hi
+    while s < e && is_ascii_ws(bytes[s]) { s += 1u64 }
+    while e > s && is_ascii_ws(bytes[e - 1u64]) { e -= 1u64 }
+    (s, e)
+}
+
+priv fn bytes_eq_ci_upper(bytes: [u8], upper: str) -> bool {
+    let ub: [u8] = upper
+    if bytes.len() != ub.len() { return false }
+    for i in 0u64..bytes.len() {
+        if std.text.ascii_upper(bytes[i]) != ub[i] { return false }
+    }
+    true
+}
+
 /// Splits an unfolded multi-line string into non-empty lines (handling `\r\n` and `\n`).
 priv fn split_non_empty_lines(input: str) -> Vec<str> {
-    let raw_lines: Vec<str> = input.lines()
-    let out: Vec<str> = []
-    for i in 0u64..raw_lines.len() {
-        let trimmed: str = raw_lines[i].trim()
-        if trimmed.len() > 0u64 {
-            out.push(trimmed)
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let out: Vec<str> = Vec.with_capacity<str>(4u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, '\n')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        if ts < te {
+            out.push(std.text.from_utf8_lossy(bytes[ts..te]))
         }
+        pos = if end < n { end + 1u64 } else { n }
     }
     out
 }
@@ -291,115 +332,143 @@ priv fn parse_rule_content_line(line: ContentLineRaw) -> RRule fails { ParseErro
             fail ParseError.PropertyParametersNotSupported(p.clone())
         }
     }
-    let kv: Vec<KvEntry> = parse_kv_pairs(line.value)?
+    let bytes: [u8] = line.value
+    let n: u64 = bytes.len()
 
-    // Check every key is a recognized RFC 5545 rule part
-    for i in 0u64..kv.len() {
-        let k: str = kv[i].key.clone()
-        if !is_known_rrule_key(k) {
-            fail ParseError.UnrecognizedParameter(k)
+    let seen_mask: u32 = 0u32
+    let freq_opt: Option<Frequency> = .None
+    let interval: u16 = 1u16
+    let count: Option<u32> = .None
+    let until: Option<DateTime> = .None
+    let week_start: Weekday = .Mon
+    let by_set_pos: Vec<i32> = []
+    let by_month: Vec<u8> = []
+    let by_month_day: Vec<i8> = []
+    let by_year_day: Vec<i16> = []
+    let by_week_no: Vec<i8> = []
+    let by_weekday: Vec<NWeekday> = []
+    let by_hour: Vec<u8> = []
+    let by_minute: Vec<u8> = []
+    let by_second: Vec<u8> = []
+    let by_easter: Option<i16> = .None
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let seg_end: u64 = std.bytes.find_byte(bytes, pos, n, ';')
+        let (is_lo, is_hi) = trim_byte_bounds(bytes, pos, seg_end)
+        pos = if seg_end < n { seg_end + 1u64 } else { n }
+        if is_lo >= is_hi {
+            continue
+        }
+
+        let seg: [u8] = bytes[is_lo..is_hi]
+        let .Some(eq_idx) = find_unquoted_byte(seg, '=') else {
+            fail ParseError.InvalidParameterFormat(std.text.from_utf8_lossy(seg))
+        }
+        let (ks, ke) = trim_byte_bounds(seg, 0u64, eq_idx)
+        let key_b: [u8] = seg[ks..ke]
+        let (vs0, ve0) = trim_byte_bounds(seg, eq_idx + 1u64, seg.len())
+        let (vs, ve) = if ve0 - vs0 >= 2u64 && seg[vs0] == '"' && seg[ve0 - 1u64] == '"' {
+            (vs0 + 1u64, ve0 - 1u64)
+        } else {
+            (vs0, ve0)
+        }
+        let val_b: [u8] = seg[vs..ve]
+
+        let bit: u32 = if bytes_eq_ci_upper(key_b, "FREQ") {
+            0u32
+        } else if bytes_eq_ci_upper(key_b, "INTERVAL") {
+            1u32
+        } else if bytes_eq_ci_upper(key_b, "COUNT") {
+            2u32
+        } else if bytes_eq_ci_upper(key_b, "UNTIL") {
+            3u32
+        } else if bytes_eq_ci_upper(key_b, "WKST") {
+            4u32
+        } else if bytes_eq_ci_upper(key_b, "BYSETPOS") {
+            5u32
+        } else if bytes_eq_ci_upper(key_b, "BYMONTH") {
+            6u32
+        } else if bytes_eq_ci_upper(key_b, "BYMONTHDAY") {
+            7u32
+        } else if bytes_eq_ci_upper(key_b, "BYYEARDAY") {
+            8u32
+        } else if bytes_eq_ci_upper(key_b, "BYWEEKNO") {
+            9u32
+        } else if bytes_eq_ci_upper(key_b, "BYDAY") || bytes_eq_ci_upper(key_b, "BYWEEKDAY") {
+            10u32
+        } else if bytes_eq_ci_upper(key_b, "BYHOUR") {
+            11u32
+        } else if bytes_eq_ci_upper(key_b, "BYMINUTE") {
+            12u32
+        } else if bytes_eq_ci_upper(key_b, "BYSECOND") {
+            13u32
+        } else if bytes_eq_ci_upper(key_b, "BYEASTER") {
+            14u32
+        } else {
+            fail ParseError.UnrecognizedParameter(std.text.ascii_upper_str(std.text.from_utf8_lossy(key_b)))
+        }
+
+        let mask_bit: u32 = 1u32 << bit
+        if (seen_mask & mask_bit) != 0u32 {
+            fail ParseError.DuplicateProperty(std.text.from_utf8_lossy(key_b))
+        }
+        seen_mask = seen_mask | mask_bit
+
+        match bit {
+            0u32 => {
+                freq_opt = .Some(parse_freq_bytes(val_b)?)
+            }
+            1u32 => {
+                let .Some(v) = parse_unsigned_bytes(val_b) else {
+                    fail ParseError.InvalidInterval(std.text.from_utf8_lossy(val_b))
+                }
+                if v > 65535u64 {
+                    fail ParseError.InvalidInterval(std.text.from_utf8_lossy(val_b))
+                }
+                interval = v.to_u16()
+            }
+            2u32 => {
+                let .Some(v) = parse_unsigned_bytes(val_b) else {
+                    fail ParseError.InvalidCount(std.text.from_utf8_lossy(val_b))
+                }
+                if v > 4_294_967_295u64 {
+                    fail ParseError.InvalidCount(std.text.from_utf8_lossy(val_b))
+                }
+                count = .Some(v.to_u32())
+            }
+            3u32 => {
+                until = .Some(parse_ical_datetime(std.text.from_utf8_lossy(val_b), .None, "UNTIL")?)
+            }
+            4u32 => {
+                match parse_weekday_bytes(val_b) {
+                    .Some(w) => { week_start = w }
+                    .None => fail ParseError.InvalidWeekdayStart(std.text.from_utf8_lossy(val_b)),
+                }
+            }
+            5u32 => { by_set_pos = parse_i32_list_bytes(val_b)? }
+            6u32 => { by_month = parse_u8_list_range_bytes(val_b, 1u64, 12u64, .Month)? }
+            7u32 => { by_month_day = parse_i8_list_range_bytes(val_b, -31i64, 31i64, .MonthDay)? }
+            8u32 => { by_year_day = parse_i16_list_range_bytes(val_b, -366i64, 366i64)? }
+            9u32 => { by_week_no = parse_i8_list_range_bytes(val_b, -53i64, 53i64, .WeekNo)? }
+            10u32 => { by_weekday = parse_nweekday_list_bytes(val_b)? }
+            11u32 => { by_hour = parse_u8_list_range_bytes(val_b, 0u64, 23u64, .Hour)? }
+            12u32 => { by_minute = parse_u8_list_range_bytes(val_b, 0u64, 59u64, .Minute)? }
+            13u32 => { by_second = parse_u8_list_range_bytes(val_b, 0u64, 59u64, .Second)? }
+            _ => {
+                let .Some(v) = parse_signed_bytes(val_b) else {
+                    fail ParseError.InvalidByEaster(std.text.from_utf8_lossy(val_b))
+                }
+                if v < -366i64 || v > 366i64 {
+                    fail ParseError.InvalidByEaster(std.text.from_utf8_lossy(val_b))
+                }
+                by_easter = .Some(v.to_i16())
+            }
         }
     }
 
-    let .Some(freq_s) = kv_get(kv, "FREQ") else {
+    let .Some(freq) = freq_opt else {
         fail ParseError.MissingProperty("FREQ")
-    }
-    let freq: Frequency = Frequency.parse(freq_s)?
-
-    let interval: u16 = match kv_get(kv, "INTERVAL") {
-        .Some(s) => {
-            let .Some(v) = parse_unsigned_bytes(s) else {
-                fail ParseError.InvalidInterval(s)
-            }
-            if v > 65535u64 {
-                fail ParseError.InvalidInterval(s)
-            }
-            v.to_u16()
-        }
-        .None => 1u16,
-    }
-
-    let count: Option<u32> = match kv_get(kv, "COUNT") {
-        .Some(s) => {
-            let .Some(v) = parse_unsigned_bytes(s) else {
-                fail ParseError.InvalidCount(s)
-            }
-            if v > 4_294_967_295u64 {
-                fail ParseError.InvalidCount(s)
-            }
-            .Some(v.to_u32())
-        }
-        .None => .None,
-    }
-
-    let until: Option<DateTime> = match kv_get(kv, "UNTIL") {
-        .Some(s) => .Some(parse_ical_datetime(s, .None, "UNTIL")?),
-        .None => .None,
-    }
-
-    let week_start: Weekday = match kv_get(kv, "WKST") {
-        .Some(s) => match parse_weekday_bytes(s) {
-            .Some(w) => w,
-            .None => fail ParseError.InvalidWeekdayStart(s),
-        }
-        .None => .Mon,
-    }
-
-    let by_set_pos: Vec<i32> = match kv_get(kv, "BYSETPOS") {
-        .Some(s) => parse_i32_list(s)?,
-        .None => [],
-    }
-    let by_month: Vec<u8> = match kv_get(kv, "BYMONTH") {
-        .Some(s) => parse_u8_list_range(s, 1u64, 12u64, .Month)?,
-        .None => [],
-    }
-    let by_month_day: Vec<i8> = match kv_get(kv, "BYMONTHDAY") {
-        .Some(s) => parse_i8_list_range(s, -31i64, 31i64, .MonthDay)?,
-        .None => [],
-    }
-    let by_year_day: Vec<i16> = match kv_get(kv, "BYYEARDAY") {
-        .Some(s) => parse_i16_list_range(s, -366i64, 366i64)?,
-        .None => [],
-    }
-    let by_week_no: Vec<i8> = match kv_get(kv, "BYWEEKNO") {
-        .Some(s) => parse_i8_list_range(s, -53i64, 53i64, .WeekNo)?,
-        .None => [],
-    }
-    let by_weekday: Vec<NWeekday> = match kv_get(kv, "BYDAY") {
-        .Some(s) => {
-            if kv_contains(kv, "BYWEEKDAY") {
-                fail ParseError.DuplicateProperty("BYDAY")
-            }
-            parse_nweekday_list(s)?
-        }
-        .None => match kv_get(kv, "BYWEEKDAY") {
-            .Some(s) => parse_nweekday_list(s)?,
-            .None => [],
-        },
-    }
-    let by_hour: Vec<u8> = match kv_get(kv, "BYHOUR") {
-        .Some(s) => parse_u8_list_range(s, 0u64, 23u64, .Hour)?,
-        .None => [],
-    }
-    let by_minute: Vec<u8> = match kv_get(kv, "BYMINUTE") {
-        .Some(s) => parse_u8_list_range(s, 0u64, 59u64, .Minute)?,
-        .None => [],
-    }
-    let by_second: Vec<u8> = match kv_get(kv, "BYSECOND") {
-        .Some(s) => parse_u8_list_range(s, 0u64, 59u64, .Second)?,
-        .None => [],
-    }
-    let by_easter: Option<i16> = match kv_get(kv, "BYEASTER") {
-        .Some(s) => {
-            let .Some(v) = parse_signed_bytes(s) else {
-                fail ParseError.InvalidByEaster(s)
-            }
-            if v < -366i64 || v > 366i64 {
-                fail ParseError.InvalidByEaster(s)
-            }
-            .Some(v.to_i16())
-        }
-        .None => .None,
     }
 
     RRule {
@@ -421,12 +490,15 @@ priv fn parse_rule_content_line(line: ContentLineRaw) -> RRule fails { ParseErro
     }
 }
 
-priv fn is_known_rrule_key(k: str) -> bool {
-    k == "FREQ" || k == "UNTIL" || k == "COUNT" || k == "INTERVAL"
-        || k == "BYSECOND" || k == "BYMINUTE" || k == "BYHOUR"
-        || k == "BYDAY" || k == "BYWEEKDAY" || k == "BYMONTHDAY"
-        || k == "BYYEARDAY" || k == "BYWEEKNO" || k == "BYMONTH"
-        || k == "BYSETPOS" || k == "WKST" || k == "BYEASTER"
+priv fn parse_freq_bytes(b: [u8]) -> Frequency fails { ParseError } {
+    if bytes_eq_ci_upper(b, "DAILY") { return .Daily }
+    if bytes_eq_ci_upper(b, "WEEKLY") { return .Weekly }
+    if bytes_eq_ci_upper(b, "MONTHLY") { return .Monthly }
+    if bytes_eq_ci_upper(b, "YEARLY") { return .Yearly }
+    if bytes_eq_ci_upper(b, "HOURLY") { return .Hourly }
+    if bytes_eq_ci_upper(b, "MINUTELY") { return .Minutely }
+    if bytes_eq_ci_upper(b, "SECONDLY") { return .Secondly }
+    fail ParseError.InvalidFrequency(std.text.from_utf8_lossy(b))
 }
 
 @derive(Copy)
@@ -459,102 +531,152 @@ priv fn fail_i8_list(kind: I8ListKind, raw: str) -> ParseError {
     }
 }
 
-priv fn parse_u8_list_range(raw: str, lo: u64, hi: u64, kind: U8ListKind) -> Vec<u8> fails { ParseError } {
-    if raw.len() == 0u64 {
-        fail fail_u8_list(kind, raw)
+priv fn parse_u8_list_range_bytes(bytes: [u8], lo: u64, hi: u64, kind: U8ListKind) -> Vec<u8> fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail fail_u8_list(kind, "")
     }
-    let parts: Vec<str> = raw.split(",")
-    let out: Vec<u8> = []
-    for i in 0u64..parts.len() {
-        let p: str = parts[i].trim()
-        let .Some(v) = parse_unsigned_bytes(p) else {
-            fail fail_u8_list(kind, raw)
+    let out: Vec<u8> = Vec.with_capacity<u8>(4u64)
+    let pos: u64 = 0u64
+    while true {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        let .Some(v) = parse_unsigned_bytes(bytes[ts..te]) else {
+            fail fail_u8_list(kind, std.text.from_utf8_lossy(bytes))
         }
         if v < lo || v > hi {
-            fail fail_u8_list(kind, raw)
+            fail fail_u8_list(kind, std.text.from_utf8_lossy(bytes))
         }
         out.push(v.to_u8())
+        if end == n { break }
+        pos = end + 1u64
     }
-    out.sort()
-    out.dedup()
+    if out.len() > 1u64 {
+        out.sort()
+        out.dedup()
+    }
     out
 }
 
-priv fn parse_i8_list_range(raw: str, lo: i64, hi: i64, kind: I8ListKind) -> Vec<i8> fails { ParseError } {
-    if raw.len() == 0u64 {
-        fail fail_i8_list(kind, raw)
+priv fn parse_i8_list_range_bytes(bytes: [u8], lo: i64, hi: i64, kind: I8ListKind) -> Vec<i8> fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail fail_i8_list(kind, "")
     }
-    let parts: Vec<str> = raw.split(",")
-    let out: Vec<i8> = []
-    for i in 0u64..parts.len() {
-        let p: str = parts[i].trim()
-        let .Some(v) = parse_signed_bytes(p) else {
-            fail fail_i8_list(kind, raw)
+    let out: Vec<i8> = Vec.with_capacity<i8>(4u64)
+    let pos: u64 = 0u64
+    while true {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        let .Some(v) = parse_signed_bytes(bytes[ts..te]) else {
+            fail fail_i8_list(kind, std.text.from_utf8_lossy(bytes))
         }
         if v < lo || v > hi {
-            fail fail_i8_list(kind, raw)
+            fail fail_i8_list(kind, std.text.from_utf8_lossy(bytes))
         }
         out.push(v.to_i8())
+        if end == n { break }
+        pos = end + 1u64
     }
-    out.sort()
-    out.dedup()
+    if out.len() > 1u64 {
+        out.sort()
+        out.dedup()
+    }
     out
 }
 
-priv fn parse_i16_list_range(raw: str, lo: i64, hi: i64) -> Vec<i16> fails { ParseError } {
-    if raw.len() == 0u64 {
-        fail ParseError.InvalidByYearDay(raw.clone())
+priv fn parse_i16_list_range_bytes(bytes: [u8], lo: i64, hi: i64) -> Vec<i16> fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail ParseError.InvalidByYearDay("")
     }
-    let parts: Vec<str> = raw.split(",")
-    let out: Vec<i16> = []
-    for i in 0u64..parts.len() {
-        let p: str = parts[i].trim()
-        let .Some(v) = parse_signed_bytes(p) else {
-            fail ParseError.InvalidByYearDay(raw.clone())
+    let out: Vec<i16> = Vec.with_capacity<i16>(4u64)
+    let pos: u64 = 0u64
+    while true {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        let .Some(v) = parse_signed_bytes(bytes[ts..te]) else {
+            fail ParseError.InvalidByYearDay(std.text.from_utf8_lossy(bytes))
         }
         if v < lo || v > hi {
-            fail ParseError.InvalidByYearDay(raw.clone())
+            fail ParseError.InvalidByYearDay(std.text.from_utf8_lossy(bytes))
         }
         out.push(v.to_i16())
+        if end == n { break }
+        pos = end + 1u64
     }
-    out.sort()
-    out.dedup()
+    if out.len() > 1u64 {
+        out.sort()
+        out.dedup()
+    }
     out
 }
 
-priv fn parse_i32_list(raw: str) -> Vec<i32> fails { ParseError } {
-    if raw.len() == 0u64 {
-        fail ParseError.InvalidBySetPos(raw.clone())
+priv fn parse_i32_list_bytes(bytes: [u8]) -> Vec<i32> fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail ParseError.InvalidBySetPos("")
     }
-    let parts: Vec<str> = raw.split(",")
-    let out: Vec<i32> = []
-    for i in 0u64..parts.len() {
-        let p: str = parts[i].trim()
-        let .Some(v) = parse_signed_bytes(p) else {
-            fail ParseError.InvalidBySetPos(raw.clone())
+    let out: Vec<i32> = Vec.with_capacity<i32>(4u64)
+    let pos: u64 = 0u64
+    while true {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        let .Some(v) = parse_signed_bytes(bytes[ts..te]) else {
+            fail ParseError.InvalidBySetPos(std.text.from_utf8_lossy(bytes))
         }
         if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
-            fail ParseError.InvalidBySetPos(raw.clone())
+            fail ParseError.InvalidBySetPos(std.text.from_utf8_lossy(bytes))
         }
         out.push(v.to_i32())
+        if end == n { break }
+        pos = end + 1u64
     }
-    out.sort()
-    out.dedup()
+    if out.len() > 1u64 {
+        out.sort()
+        out.dedup()
+    }
     out
 }
 
-priv fn parse_nweekday_list(raw: str) -> Vec<NWeekday> fails { ParseError } {
-    if raw.len() == 0u64 {
-        fail ParseError.InvalidWeekday(raw.clone())
+priv fn parse_nweekday_bytes(bytes: [u8]) -> NWeekday fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n < 2u64 {
+        fail ParseError.InvalidWeekday(std.text.from_utf8_lossy(bytes))
     }
-    let parts: Vec<str> = raw.split(",")
-    let out: Vec<NWeekday> = []
-    for i in 0u64..parts.len() {
-        let p: str = parts[i].trim()
-        out.push(NWeekday.parse(p)?)
+    let .Some(wd) = parse_weekday_bytes(bytes[n - 2u64..n]) else {
+        fail ParseError.InvalidWeekday(std.text.from_utf8_lossy(bytes))
     }
-    out.sort()
-    out.dedup()
+    if n == 2u64 {
+        return .Every(wd)
+    }
+    let .Some(ord) = parse_signed_bytes(bytes[0u64..n - 2u64]) else {
+        fail ParseError.InvalidWeekday(std.text.from_utf8_lossy(bytes))
+    }
+    if ord == 0i64 || ord < -366i64 || ord > 366i64 {
+        fail ParseError.InvalidWeekday(std.text.from_utf8_lossy(bytes))
+    }
+    .Nth(ord.to_i16(), wd)
+}
+
+priv fn parse_nweekday_list_bytes(bytes: [u8]) -> Vec<NWeekday> fails { ParseError } {
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail ParseError.InvalidWeekday("")
+    }
+    let out: Vec<NWeekday> = Vec.with_capacity<NWeekday>(4u64)
+    let pos: u64 = 0u64
+    while true {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        out.push(parse_nweekday_bytes(bytes[ts..te])?)
+        if end == n { break }
+        pos = end + 1u64
+    }
+    if out.len() > 1u64 {
+        out.sort()
+        out.dedup()
+    }
     out
 }
 
@@ -595,14 +717,17 @@ priv fn parse_dtstart_line(line: ContentLineRaw) -> ParsedStartLine fails { Pars
 priv fn parse_date_list_line(line: ContentLineRaw) -> Vec<DateTime> fails { ParseError } {
     let (tz_opt, _val_param) = parse_date_params(line.params)?
     let prop_name: str = line.name.to_str()
-    let parts: Vec<str> = line.value.split(",")
-    let out: Vec<DateTime> = []
-    for i in 0u64..parts.len() {
-        let item: str = parts[i].trim()
-        if item.len() == 0u64 {
-            continue
+    let bytes: [u8] = line.value
+    let n: u64 = bytes.len()
+    let out: Vec<DateTime> = Vec.with_capacity<DateTime>(4u64)
+    let pos: u64 = 0u64
+    while pos < n {
+        let end: u64 = std.bytes.find_byte(bytes, pos, n, ',')
+        let (ts, te) = trim_byte_bounds(bytes, pos, end)
+        if ts < te {
+            out.push(parse_ical_datetime(std.text.from_utf8_lossy(bytes[ts..te]), tz_opt, prop_name)?)
         }
-        out.push(parse_ical_datetime(item, tz_opt, prop_name)?)
+        pos = if end < n { end + 1u64 } else { n }
     }
     out
 }

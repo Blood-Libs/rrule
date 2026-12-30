@@ -3,7 +3,7 @@
 /// `caps: []`, compatible with native and `wasm32-unknown-unknown`.
 Package {
     name: "rrule"
-    version: "0.1.0"
+    version: "0.2.0"
     src: "src"
     caps: []
     test_deps: [Dep { name: "verify", source: .Blood }]

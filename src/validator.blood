@@ -348,40 +348,31 @@ pub fn validate_rrule(r: RRule, dt_start: DateTime) -> ValidatedRRule fails { RR
 
 priv fn normalize_spec(r: RRule) -> RRule {
     let by_set_pos: Vec<i32> = r.by_set_pos.clone()
-    by_set_pos.sort()
-    by_set_pos.dedup()
+    if by_set_pos.len() > 1u64 { by_set_pos.sort(); by_set_pos.dedup() }
 
     let by_month: Vec<u8> = r.by_month.clone()
-    by_month.sort()
-    by_month.dedup()
+    if by_month.len() > 1u64 { by_month.sort(); by_month.dedup() }
 
     let by_month_day: Vec<i8> = r.by_month_day.clone()
-    by_month_day.sort()
-    by_month_day.dedup()
+    if by_month_day.len() > 1u64 { by_month_day.sort(); by_month_day.dedup() }
 
     let by_year_day: Vec<i16> = r.by_year_day.clone()
-    by_year_day.sort()
-    by_year_day.dedup()
+    if by_year_day.len() > 1u64 { by_year_day.sort(); by_year_day.dedup() }
 
     let by_week_no: Vec<i8> = r.by_week_no.clone()
-    by_week_no.sort()
-    by_week_no.dedup()
+    if by_week_no.len() > 1u64 { by_week_no.sort(); by_week_no.dedup() }
 
     let by_weekday: Vec<NWeekday> = r.by_weekday.clone()
-    by_weekday.sort()
-    by_weekday.dedup()
+    if by_weekday.len() > 1u64 { by_weekday.sort(); by_weekday.dedup() }
 
     let by_hour: Vec<u8> = r.by_hour.clone()
-    by_hour.sort()
-    by_hour.dedup()
+    if by_hour.len() > 1u64 { by_hour.sort(); by_hour.dedup() }
 
     let by_minute: Vec<u8> = r.by_minute.clone()
-    by_minute.sort()
-    by_minute.dedup()
+    if by_minute.len() > 1u64 { by_minute.sort(); by_minute.dedup() }
 
     let by_second: Vec<u8> = r.by_second.clone()
-    by_second.sort()
-    by_second.dedup()
+    if by_second.len() > 1u64 { by_second.sort(); by_second.dedup() }
 
     RRule {
         freq: r.freq,

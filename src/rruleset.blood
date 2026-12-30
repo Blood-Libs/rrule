@@ -238,10 +238,13 @@ priv fn push_ical_date_lines(mut b: std.text.Builder, prop: str, dates: Vec<Date
 pub struct RRuleSetIter {
     priv rrule_iters: Vec<RRuleIter>
     priv rrule_heads: Vec<Option<DateTime>>
+    priv rrule_head_ts: Vec<i64>
     priv rdates: Vec<DateTime>
+    priv rdate_ts: Vec<i64>
     priv rdate_idx: u64
     priv exrule_iters: Vec<RRuleIter>
     priv exrule_heads: Vec<Option<DateTime>>
+    priv exrule_head_ts: Vec<i64>
     priv exdate_ts: Vec<i64>
     priv exdate_idx: u64
     priv last_yielded_ts: Option<i64>
@@ -253,42 +256,73 @@ pub struct RRuleSetIter {
 pub fn RRuleSetIter.new(set: RRuleSet, limited: bool) -> RRuleSetIter {
     let eff_limited: bool = limited || set.limited
 
-    let rrule_iters: Vec<RRuleIter> = []
-    let rrule_heads: Vec<Option<DateTime>> = []
-    for i in 0u64..set.rrules.len() {
+    let nr: u64 = set.rrules.len()
+    let rrule_iters: Vec<RRuleIter> = Vec.with_capacity<RRuleIter>(nr)
+    let rrule_heads: Vec<Option<DateTime>> = Vec.with_capacity<Option<DateTime>>(nr)
+    let rrule_head_ts: Vec<i64> = Vec.with_capacity<i64>(nr)
+    for i in 0u64..nr {
         let it: RRuleIter = RRuleIter.new(set.rrules[i].clone(), eff_limited)
-        let first: Option<DateTime> = it.next()
+        match rrule_iter_next_with_ts(mut it) {
+            .Some((dt, ts)) => {
+                rrule_heads.push(.Some(move dt))
+                rrule_head_ts.push(ts)
+            }
+            .None => {
+                rrule_heads.push(.None)
+                rrule_head_ts.push(0i64)
+            }
+        }
         rrule_iters.push(move it)
-        rrule_heads.push(move first)
     }
 
     let rdates: Vec<DateTime> = set.rdates.clone()
-    rdates.sort()
-    rdates.dedup()
-
-    let exrule_iters: Vec<RRuleIter> = []
-    let exrule_heads: Vec<Option<DateTime>> = []
-    for i in 0u64..set.exrules.len() {
-        let it: RRuleIter = RRuleIter.new(set.exrules[i].clone(), eff_limited)
-        let first: Option<DateTime> = it.next()
-        exrule_iters.push(move it)
-        exrule_heads.push(move first)
+    if rdates.len() > 1u64 {
+        rdates.sort()
+        rdates.dedup()
+    }
+    let rdate_ts: Vec<i64> = Vec.with_capacity<i64>(rdates.len())
+    for i in 0u64..rdates.len() {
+        rdate_ts.push(rdates[i].timestamp())
     }
 
-    let exdate_ts: Vec<i64> = []
+    let ne: u64 = set.exrules.len()
+    let exrule_iters: Vec<RRuleIter> = Vec.with_capacity<RRuleIter>(ne)
+    let exrule_heads: Vec<Option<DateTime>> = Vec.with_capacity<Option<DateTime>>(ne)
+    let exrule_head_ts: Vec<i64> = Vec.with_capacity<i64>(ne)
+    for i in 0u64..ne {
+        let it: RRuleIter = RRuleIter.new(set.exrules[i].clone(), eff_limited)
+        match rrule_iter_next_with_ts(mut it) {
+            .Some((dt, ts)) => {
+                exrule_heads.push(.Some(move dt))
+                exrule_head_ts.push(ts)
+            }
+            .None => {
+                exrule_heads.push(.None)
+                exrule_head_ts.push(0i64)
+            }
+        }
+        exrule_iters.push(move it)
+    }
+
+    let exdate_ts: Vec<i64> = Vec.with_capacity<i64>(set.exdates.len())
     for i in 0u64..set.exdates.len() {
         exdate_ts.push(set.exdates[i].timestamp())
     }
-    exdate_ts.sort()
-    exdate_ts.dedup()
+    if exdate_ts.len() > 1u64 {
+        exdate_ts.sort()
+        exdate_ts.dedup()
+    }
 
     RRuleSetIter {
         rrule_iters,
         rrule_heads,
+        rrule_head_ts,
         rdates,
+        rdate_ts,
         rdate_idx: 0u64,
         exrule_iters,
         exrule_heads,
+        exrule_head_ts,
         exdate_ts,
         exdate_idx: 0u64,
         last_yielded_ts: .None,
@@ -322,9 +356,8 @@ priv fn rruleset_is_excluded(mut it: RRuleSetIter, ts: i64) -> bool {
     let excluded: bool = false
     for j in 0u64..it.exrule_iters.len() {
         let loops: u64 = 0u64
-        while true {
-            let .Some(head) = it.exrule_heads[j].clone() else { break }
-            let hts: i64 = head.timestamp()
+        while it.exrule_heads[j] is .Some(_) {
+            let hts: i64 = it.exrule_head_ts[j]
             if hts < ts {
                 if it.limited {
                     loops += 1u64
@@ -333,8 +366,15 @@ priv fn rruleset_is_excluded(mut it: RRuleSetIter, ts: i64) -> bool {
                         return false
                     }
                 }
-                let next_val: Option<DateTime> = RRuleIter.next(mut it.exrule_iters[j])
-                it.exrule_heads[j] = move next_val
+                match rrule_iter_next_with_ts(mut it.exrule_iters[j]) {
+                    .Some((ndt, nts)) => {
+                        it.exrule_heads[j] = .Some(move ndt)
+                        it.exrule_head_ts[j] = nts
+                    }
+                    .None => {
+                        it.exrule_heads[j] = .None
+                    }
+                }
             } else {
                 if hts == ts {
                     excluded = true
@@ -346,8 +386,8 @@ priv fn rruleset_is_excluded(mut it: RRuleSetIter, ts: i64) -> bool {
     excluded
 }
 
-/// Pulls the next chronological, deduplicated, non-excluded occurrence from `it`.
-pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
+/// Pulls the next chronological, deduplicated, non-excluded occurrence with its UTC timestamp.
+priv fn RRuleSetIter.next_with_ts(mut it: RRuleSetIter) -> Option<(DateTime, i64)> {
     if it.was_limited_flag {
         return .None
     }
@@ -361,8 +401,8 @@ pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
         let has_best: bool = false
 
         for i in 0u64..it.rrule_heads.len() {
-            if it.rrule_heads[i] is .Some(d) {
-                let ts: i64 = d.timestamp()
+            if it.rrule_heads[i] is .Some(_) {
+                let ts: i64 = it.rrule_head_ts[i]
                 if !has_best || ts < best_ts {
                     has_best = true
                     best_ts = ts
@@ -373,7 +413,7 @@ pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
         }
 
         if it.rdate_idx < it.rdates.len() {
-            let rts: i64 = it.rdates[it.rdate_idx].timestamp()
+            let rts: i64 = it.rdate_ts[it.rdate_idx]
             if !has_best || rts < best_ts {
                 has_best = true
                 best_ts = rts
@@ -394,8 +434,15 @@ pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
             let .Some(d) = it.rrule_heads[best_rrule_idx].clone() else {
                 return .None
             }
-            let nxt: Option<DateTime> = RRuleIter.next(mut it.rrule_iters[best_rrule_idx])
-            it.rrule_heads[best_rrule_idx] = move nxt
+            match rrule_iter_next_with_ts(mut it.rrule_iters[best_rrule_idx]) {
+                .Some((ndt, nts)) => {
+                    it.rrule_heads[best_rrule_idx] = .Some(move ndt)
+                    it.rrule_head_ts[best_rrule_idx] = nts
+                }
+                .None => {
+                    it.rrule_heads[best_rrule_idx] = .None
+                }
+            }
             if it.rrule_iters[best_rrule_idx].was_limited() {
                 it.was_limited_flag = true
             }
@@ -425,9 +472,17 @@ pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
         }
 
         it.last_yielded_ts = .Some(best_ts)
-        return .Some(cand)
+        return .Some((move cand, best_ts))
     }
     .None
+}
+
+/// Pulls the next chronological, deduplicated, non-excluded occurrence from `it`.
+pub fn RRuleSetIter.next(mut it: RRuleSetIter) -> Option<DateTime> {
+    match it.next_with_ts() {
+        .Some((dt, _)) => .Some(move dt),
+        .None => .None,
+    }
 }
 
 impl std.Iter<DateTime> for RRuleSetIter {
@@ -452,7 +507,6 @@ pub fn RRuleSet.iter_limited(set: RRuleSet) -> RRuleSetIter {
 
 /// Collects up to `limit` occurrences of `set` (applying `after_filter`/`before_filter` if set).
 pub fn RRuleSet.all(set: RRuleSet, limit: u64) -> RRuleResult {
-    let it: RRuleSetIter = RRuleSetIter.new(set, true)
     let after_ts: Option<i64> = match set.after_filter {
         .Some(a) => .Some(a.timestamp()),
         .None => .None,
@@ -461,12 +515,27 @@ pub fn RRuleSet.all(set: RRuleSet, limit: u64) -> RRuleResult {
         .Some(b) => .Some(b.timestamp()),
         .None => .None,
     }
-    let dates: Vec<DateTime> = []
+
+    // Fast path: single RRULE with no EXRULEs and no RDATEs (bypasses k-way merge)
+    if set.rrules.len() == 1u64 && set.exrules.len() == 0u64 && set.rdates.len() == 0u64 {
+        let exdate_ts: Vec<i64> = Vec.with_capacity<i64>(set.exdates.len())
+        for i in 0u64..set.exdates.len() {
+            exdate_ts.push(set.exdates[i].timestamp())
+        }
+        if exdate_ts.len() > 1u64 {
+            exdate_ts.sort()
+            exdate_ts.dedup()
+        }
+        return collect_single_rule_all(set.rrules[0u64], limit, after_ts, before_ts, exdate_ts, true)
+    }
+
+    let it: RRuleSetIter = RRuleSetIter.new(set, true)
+    let init_cap: u64 = if limit < 256u64 { limit } else { 256u64 }
+    let dates: Vec<DateTime> = Vec.with_capacity<DateTime>(init_cap)
     while dates.len() < limit {
-        let .Some(dt) = it.next() else {
+        let .Some((dt, ts)) = it.next_with_ts() else {
             return RRuleResult { dates, limited: it.was_limited() }
         }
-        let ts: i64 = dt.timestamp()
         if before_ts is .Some(bts) {
             if ts > bts {
                 return RRuleResult { dates, limited: false }
@@ -477,14 +546,13 @@ pub fn RRuleSet.all(set: RRuleSet, limit: u64) -> RRuleResult {
                 continue
             }
         }
-        dates.push(dt)
+        dates.push(move dt)
     }
 
     // Peek one more occurrence to accurately report whether output was truncated.
     let truncated: bool = it.was_limited()
     if !truncated {
-        while it.next() is .Some(extra) {
-            let ts: i64 = extra.timestamp()
+        while it.next_with_ts() is .Some((_, ts)) {
             if before_ts is .Some(bts) {
                 if ts > bts { break }
             }
@@ -509,16 +577,15 @@ pub fn RRuleSet.all_unchecked(set: RRuleSet) -> Vec<DateTime> {
         .Some(b) => .Some(b.timestamp()),
         .None => .None,
     }
-    let dates: Vec<DateTime> = []
-    while it.next() is .Some(dt) {
-        let ts: i64 = dt.timestamp()
+    let dates: Vec<DateTime> = Vec.with_capacity<DateTime>(64u64)
+    while it.next_with_ts() is .Some((dt, ts)) {
         if before_ts is .Some(bts) {
             if ts > bts { break }
         }
         if after_ts is .Some(ats) {
             if ts < ats { continue }
         }
-        dates.push(dt)
+        dates.push(move dt)
     }
     dates
 }
@@ -528,15 +595,14 @@ pub fn RRuleSet.between(set: RRuleSet, after: DateTime, before: DateTime, inclus
     let after_ts: i64 = after.timestamp()
     let before_ts: i64 = before.timestamp()
     let it: RRuleSetIter = RRuleSetIter.new(set, true)
-    let dates: Vec<DateTime> = []
-    while it.next() is .Some(dt) {
-        let ts: i64 = dt.timestamp()
+    let dates: Vec<DateTime> = Vec.with_capacity<DateTime>(32u64)
+    while it.next_with_ts() is .Some((dt, ts)) {
         if inclusive {
             if ts > before_ts { break }
-            if ts >= after_ts { dates.push(dt) }
+            if ts >= after_ts { dates.push(move dt) }
         } else {
             if ts >= before_ts { break }
-            if ts > after_ts { dates.push(dt) }
+            if ts > after_ts { dates.push(move dt) }
         }
     }
     dates
@@ -553,24 +619,23 @@ pub fn RRuleSet.between_limited(
     let after_ts: i64 = after.timestamp()
     let before_ts: i64 = before.timestamp()
     let it: RRuleSetIter = RRuleSetIter.new(set, true)
-    let dates: Vec<DateTime> = []
+    let init_cap: u64 = if limit < 256u64 { limit } else { 256u64 }
+    let dates: Vec<DateTime> = Vec.with_capacity<DateTime>(init_cap)
     while dates.len() < limit {
-        let .Some(dt) = it.next() else {
+        let .Some((dt, ts)) = it.next_with_ts() else {
             return RRuleResult { dates, limited: it.was_limited() }
         }
-        let ts: i64 = dt.timestamp()
         if inclusive {
             if ts > before_ts { return RRuleResult { dates, limited: false } }
-            if ts >= after_ts { dates.push(dt) }
+            if ts >= after_ts { dates.push(move dt) }
         } else {
             if ts >= before_ts { return RRuleResult { dates, limited: false } }
-            if ts > after_ts { dates.push(dt) }
+            if ts > after_ts { dates.push(move dt) }
         }
     }
     let truncated: bool = it.was_limited()
     if !truncated {
-        while it.next() is .Some(dt) {
-            let ts: i64 = dt.timestamp()
+        while it.next_with_ts() is .Some((_, ts)) {
             if inclusive {
                 if ts > before_ts { break }
                 if ts >= after_ts { truncated = true; break }
@@ -587,10 +652,9 @@ pub fn RRuleSet.between_limited(
 pub fn RRuleSet.after(set: RRuleSet, dt: DateTime, inclusive: bool) -> Option<DateTime> {
     let target: i64 = dt.timestamp()
     let it: RRuleSetIter = RRuleSetIter.new(set, true)
-    while it.next() is .Some(cur) {
-        let ts: i64 = cur.timestamp()
+    while it.next_with_ts() is .Some((cur, ts)) {
         if (inclusive && ts >= target) || (!inclusive && ts > target) {
-            return .Some(cur)
+            return .Some(move cur)
         }
     }
     .None
@@ -601,12 +665,11 @@ pub fn RRuleSet.before(set: RRuleSet, dt: DateTime, inclusive: bool) -> Option<D
     let target: i64 = dt.timestamp()
     let it: RRuleSetIter = RRuleSetIter.new(set, true)
     let last: Option<DateTime> = .None
-    while it.next() is .Some(cur) {
-        let ts: i64 = cur.timestamp()
+    while it.next_with_ts() is .Some((cur, ts)) {
         if (inclusive && ts > target) || (!inclusive && ts >= target) {
             break
         }
-        last = .Some(cur)
+        last = .Some(move cur)
     }
     last
 }

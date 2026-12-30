@@ -172,6 +172,54 @@ pub fn DateTime.from_ymd_hms_lenient(
     }
 }
 
+/// Fast internal lenient constructor when civil components and `days` are already validated.
+/// Returns `(DateTime, utc_timestamp)`.
+priv fn datetime_from_valid_local_lenient(
+    tz: Tz,
+    year: i32,
+    month: u8,
+    day: u8,
+    days: i64,
+    tod: i64,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> (DateTime, i64) {
+    let local_secs: i64 = days * SECS_PER_DAY + tod
+    match tz.resolve_local(local_secs) {
+        .Unique(zi) => {
+            let off: i32 = zi.offset_secs
+            (
+                DateTime { year, month, day, hour, minute, second, offset_secs: off, tz: tz.clone() },
+                local_secs - off.to_i64(),
+            )
+        }
+        .Ambiguous { earlier, .. } => {
+            let off: i32 = earlier.offset_secs
+            (
+                DateTime { year, month, day, hour, minute, second, offset_secs: off, tz: tz.clone() },
+                local_secs - off.to_i64(),
+            )
+        }
+        .Gap { before, .. } => {
+            let utc_secs: i64 = local_secs - before.offset_secs.to_i64()
+            (DateTime.from_utc_timestamp(tz, utc_secs), utc_secs)
+        }
+    }
+}
+
+/// Constructs a [[DateTime]] from a shifted local wall-clock timestamp with a known active offset.
+@inline
+priv fn datetime_from_local_secs_with_offset(tz: Tz, local_secs: i64, offset_secs: i32) -> DateTime {
+    let days: i64 = std.i64.div_floor(local_secs, SECS_PER_DAY)
+    let rem: i64 = local_secs - days * SECS_PER_DAY
+    let (year, month, day) = ymd_from_days(days)
+    let hour: u8 = (rem / 3600i64).to_u8()
+    let minute: u8 = ((rem % 3600i64) / 60i64).to_u8()
+    let second: u8 = (rem % 60i64).to_u8()
+    DateTime { year, month, day, hour, minute, second, offset_secs, tz: tz.clone() }
+}
+
 /// Convenience constructor for UTC datetimes.
 pub fn DateTime.utc(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime fails { ParseError } {
     DateTime.from_ymd_hms(Tz.utc(), year, month, day, hour, minute, second)?

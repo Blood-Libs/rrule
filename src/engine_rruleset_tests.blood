@@ -428,3 +428,91 @@ test "all(limit) truncation flag, between_limited, parse_rfc3339, and with_timez
     assert ny_dt.to_rfc3339_offset() == "2024-01-01T04:00:00-05:00"
     assert ny_dt == a
 }
+
+test "v0.2.0: built-in IANA historical regimes and southern hemisphere DST" {
+    // US pre-2007 (April first Sunday) vs 2007+ (March second Sunday)
+    let ny: Tz = Tz.from_iana("America/New_York")?
+    assert ny.resolve_civil(2006i32, 3u8, 15u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: -18000i32, is_dst: false, .. })
+    assert ny.resolve_civil(2007i32, 3u8, 15u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: -14400i32, is_dst: true, .. })
+    // EU pre-1996 (September last Sunday) vs 1996+ (October last Sunday)
+    let berlin: Tz = Tz.from_iana("Europe/Berlin")?
+    assert berlin.resolve_civil(1995i32, 10u8, 15u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: 3600i32, is_dst: false, .. })
+    assert berlin.resolve_civil(1996i32, 10u8, 15u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: 7200i32, is_dst: true, .. })
+    // Brazil 2008-2018 DST vs 2019+ fixed UTC-3
+    let sp: Tz = Tz.from_iana("America/Sao_Paulo")?
+    assert sp.resolve_civil(2018i32, 12u8, 1u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: -7200i32, is_dst: true, .. })
+    assert sp.resolve_civil(2019i32, 12u8, 1u8, 12u8, 0u8, 0u8) is .Unique(ZoneInfo { offset_secs: -10800i32, is_dst: false, .. })
+    // Southern hemisphere DST gap & fold in Australia/Sydney
+    let syd: Tz = Tz.from_iana("Australia/Sydney")?
+    // 2024-10-06 02:30 falls in spring-forward gap (+10 -> +11)
+    assert syd.resolve_civil(2024i32, 10u8, 6u8, 2u8, 30u8, 0u8) is .Gap { gap_secs: 3600i64, .. }
+    // 2024-04-07 02:30 falls in fall-back fold (+11 -> +10)
+    assert syd.resolve_civil(2024i32, 4u8, 7u8, 2u8, 30u8, 0u8) is .Ambiguous {
+        earlier: ZoneInfo { offset_secs: 39600i32, is_dst: true, .. },
+        later: ZoneInfo { offset_secs: 36000i32, is_dst: false, .. },
+    }
+}
+
+test "v0.2.0: single-rule RRuleSet.all fast path matches RRuleSetIter across DST, EXDATE, filters, and dedup" {
+    // Spring-forward gap with BYHOUR=2,3: 02:00 shifts to 03:00 EDT colliding with 03:00 EDT -> deduplicated!
+    let src: str = "DTSTART;TZID=America/New_York:20240309T020000\nRRULE:FREQ=DAILY;COUNT=6;BYHOUR=2,3\nEXDATE;TZID=America/New_York:20240309T030000"
+    let set: RRuleSet = RRuleSet.parse(src)?
+    let fast: RRuleResult = set.all(20u64)
+    let via_iter: Vec<DateTime> = []
+    let it: RRuleSetIter = set.iter_limited()
+    while it.next() is .Some(dt) {
+        via_iter.push(move dt)
+    }
+    assert !fast.limited
+    assert fast.dates == via_iter
+    // Cross-check limit=0 and bounded truncation
+    let z: RRuleResult = set.all(0u64)
+    assert z.dates.len() == 0u64
+    assert z.limited
+    let bounded: RRuleResult = set.all(2u64)
+    assert bounded.dates.len() == 2u64
+    assert bounded.limited
+    assert bounded.dates[0u64] == fast.dates[0u64]
+    assert bounded.dates[1u64] == fast.dates[1u64]
+    // with_after / with_before on single-rule fast path
+    let filtered: RRuleSet = set
+        .clone()
+        .with_after(fast.dates[1u64])
+        .with_before(fast.dates[2u64])
+    let fres: RRuleResult = filtered.all(10u64)
+    assert !fres.limited
+    assert fres.dates.len() == 2u64
+    assert fres.dates[0u64] == fast.dates[1u64]
+    assert fres.dates[1u64] == fast.dates[2u64]
+}
+
+test "v0.2.0: cross-year weekly trailing days and southern hemisphere TzYearCache boundary" {
+    // Weekly rule spanning Dec 2024 -> Jan 2025 in Australia/Sydney (DST across year boundary)
+    let src: str = "DTSTART;TZID=Australia/Sydney:20241223T090000\nRRULE:FREQ=WEEKLY;COUNT=6;WKST=MO;BYDAY=MO,FR"
+    let set: RRuleSet = RRuleSet.parse(src)?
+    let res: RRuleResult = set.all(20u64)
+    assert !res.limited
+    assert res.dates.len() == 6u64
+    assert res.dates[0u64].to_rfc3339_offset() == "2024-12-23T09:00:00+11:00"
+    assert res.dates[2u64].to_rfc3339_offset() == "2024-12-30T09:00:00+11:00"
+    assert res.dates[3u64].to_rfc3339_offset() == "2025-01-03T09:00:00+11:00"
+    assert res.dates[5u64].to_rfc3339_offset() == "2025-01-10T09:00:00+11:00"
+
+    // Yearly rule crossing Brazil's 2018 -> 2019 DST abolition
+    let sp_set: RRuleSet = RRuleSet.parse("DTSTART;TZID=America/Sao_Paulo:20171215T100000\nRRULE:FREQ=YEARLY;COUNT=4")?
+    let sp_res: RRuleResult = sp_set.all(10u64)
+    assert sp_res.dates.len() == 4u64
+    assert sp_res.dates[0u64].offset_secs == -7200i32
+    assert sp_res.dates[1u64].offset_secs == -7200i32
+    assert sp_res.dates[2u64].offset_secs == -10800i32
+    assert sp_res.dates[3u64].offset_secs == -10800i32
+}
+
+test "v0.2.0: parser rejects BYDAY+BYWEEKDAY duplicate and handles single-pass lists" {
+    assert (try RRule.parse("FREQ=WEEKLY;BYDAY=MO;BYWEEKDAY=TU")) is .Err(.Parse(.DuplicateProperty(_)))
+    let r: RRule = RRule.parse("FREQ=YEARLY;BYMONTH=12,1,12;BYMONTHDAY=-1,15,-1;BYDAY=2MO,-1FR,2MO;BYSETPOS=-1,1")?
+    assert r.by_month == [1u8, 12u8]
+    assert r.by_month_day == [-1i8, 15i8]
+    assert r.by_set_pos == [-1i32, 1i32]
+    assert r.by_weekday.len() == 2u64
+}

@@ -72,15 +72,8 @@ priv struct PosixDst {
 
 @derive(Eq)
 priv struct PosixTz {
-    priv raw: str
     priv std_info: ZoneInfo
     priv dst: Option<PosixDst>
-}
-
-@derive(Eq)
-priv struct TzRegime {
-    priv from_year: i32
-    priv posix: PosixTz
 }
 
 @derive(Eq)
@@ -100,9 +93,20 @@ priv enum TzKind {
         offset_secs: i32
         abbrev: str
     }
+    Builtin(u8)
     Posix(PosixTz)
-    Regimes(Vec<TzRegime>)
     Tzif(TzifData)
+}
+
+/// Compact per-year cached DST transition descriptor for fast recurrence generation.
+@derive(Copy)
+priv struct TzYearCache {
+    priv mode: u8          // 0 = fixed/utc/floating, 1 = north DST, 2 = south DST, 3 = full resolve fallback
+    priv year: i32
+    priv std_off: i32
+    priv dst_off: i32
+    priv start_utc: i64
+    priv end_utc: i64
 }
 
 /// A pure, self-contained timezone descriptor used by [[DateTime]], [[RRule]], and [[RRuleSet]].
@@ -236,8 +240,8 @@ pub fn Tz.offset_at(tz: Tz, unix_secs: i64) -> ZoneInfo {
         .Utc => ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
         .Floating => ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "" },
         .Fixed { offset_secs, abbrev } => ZoneInfo { offset_secs, is_dst: false, abbrev: abbrev.clone() },
+        .Builtin(id) => builtin_offset_at(id, unix_secs),
         .Posix(p) => posix_offset_at(p, unix_secs),
-        .Regimes(rs) => regimes_offset_at(rs, unix_secs),
         .Tzif(d) => tzif_offset_at(d, unix_secs),
     }
 }
@@ -248,8 +252,8 @@ pub fn Tz.resolve_local(tz: Tz, local_unix_secs: i64) -> LocalResolve {
         .Utc => .Unique(ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" }),
         .Floating => .Unique(ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "" }),
         .Fixed { offset_secs, abbrev } => .Unique(ZoneInfo { offset_secs, is_dst: false, abbrev: abbrev.clone() }),
+        .Builtin(id) => builtin_resolve_local(id, local_unix_secs),
         .Posix(p) => posix_resolve_local(p, local_unix_secs),
-        .Regimes(rs) => regimes_resolve_local(rs, local_unix_secs),
         .Tzif(d) => tzif_resolve_local(d, local_unix_secs),
     }
 }
@@ -370,7 +374,7 @@ priv fn parse_posix_tz_str(raw: str) -> PosixTz fails { ParseError } {
     let std_info = ZoneInfo { offset_secs: std_off, is_dst: false, abbrev: std_abbrev }
 
     if c.eof() {
-        return PosixTz { raw: raw.clone(), std_info, dst: .None }
+        return PosixTz { std_info, dst: .None }
     }
 
     let dst_abbrev: str = posix_parse_designation(mut c, raw)?
@@ -388,7 +392,7 @@ priv fn parse_posix_tz_str(raw: str) -> PosixTz fails { ParseError } {
         fail ParseError.InvalidTimezone(raw.clone())
     }
     let dst_info = ZoneInfo { offset_secs: dst_off, is_dst: true, abbrev: dst_abbrev }
-    PosixTz { raw: raw.clone(), std_info, dst: .Some(PosixDst { info: dst_info, start, end }) }
+    PosixTz { std_info, dst: .Some(PosixDst { info: dst_info, start, end }) }
 }
 
 priv fn posix_expect_byte(mut c: PosixCursor, expected: u8, raw: str) fails { ParseError } {
@@ -546,6 +550,26 @@ priv fn posix_parse_rule(mut c: PosixCursor, raw: str) -> PosixRule fails { Pars
     PosixRule { date, time_secs }
 }
 
+@inline
+priv fn rule_mwd_day(year: i32, month: u8, week: u8, weekday: u8) -> i64 {
+    let first_day: i64 = std.time.days_from_civil(std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(1u8),
+    })
+    let first_wd: i64 = std.i64.rem_floor(first_day + 4i64, 7i64)
+    let delta: i64 = (weekday.to_i64() - first_wd + 7i64) % 7i64
+    let dom: i64 = 1i64 + delta + (week.to_i64() - 1i64) * 7i64
+    let dim: i64 = std.time.days_in_month(year, std.time.Month(month)).to_i64()
+    let clamped: i64 = if dom > dim { dom - 7i64 } else { dom }
+    first_day + (clamped - 1i64)
+}
+
+@inline
+priv fn rule_mwd_utc(year: i32, month: u8, week: u8, weekday: u8, time_secs: i64, active_off: i32) -> i64 {
+    rule_mwd_day(year, month, week, weekday) * SECS_PER_DAY + time_secs - active_off.to_i64()
+}
+
 priv fn rule_day(year: i32, date: PosixRuleDate) -> i64 {
     match date {
         .Julian1(n) => {
@@ -565,20 +589,7 @@ priv fn rule_day(year: i32, date: PosixRuleDate) -> i64 {
             })
             jan1 + n.to_i64()
         }
-        .MonthWeekDay { month, week, weekday } => {
-            let first = std.time.Date {
-                year,
-                month: std.time.Month(month),
-                day: std.time.Day(1u8),
-            }
-            let first_day: i64 = std.time.days_from_civil(first)
-            let first_wd: i64 = Weekday.from_std(std.time.weekday(first)).num_days_from_sunday().to_i64()
-            let delta: i64 = (weekday.to_i64() - first_wd + 7i64) % 7i64
-            let dom: i64 = 1i64 + delta + (week.to_i64() - 1i64) * 7i64
-            let dim: i64 = std.time.days_in_month(year, std.time.Month(month)).to_i64()
-            let clamped: i64 = if dom > dim { dom - 7i64 } else { dom }
-            first_day + (clamped - 1i64)
-        }
+        .MonthWeekDay { month, week, weekday } => rule_mwd_day(year, month, week, weekday),
     }
 }
 
@@ -620,23 +631,25 @@ priv fn posix_events_for_years(d: PosixDst, std_off: i32, y_start: i32, y_end: i
     let evs: [PosixEvent; 16] = [PosixEvent { t: 0i64, into_dst: false }; 16]
     let len: u64 = 0u64
     if y_start > y_end { return (evs, 0u64) }
+    let s: i64 = rule_utc_secs(y_start, d.start, std_off)
+    let e: i64 = rule_utc_secs(y_start, d.end, d.info.offset_secs)
     for y in y_start..=y_end {
-        let s: i64 = rule_utc_secs(y, d.start, std_off)
-        let e: i64 = rule_utc_secs(y, d.end, d.info.offset_secs)
         let s_next: i64 = rule_utc_secs(y + 1i32, d.start, std_off)
         let e_next: i64 = rule_utc_secs(y + 1i32, d.end, d.info.offset_secs)
         if s == e {
             insert_posix_event(mut evs, mut len, s, false)
-            continue
+        } else {
+            let skip_end: bool = s < e && e >= s_next
+            let skip_start: bool = e < s && s >= e_next
+            if !skip_start {
+                insert_posix_event(mut evs, mut len, s, true)
+            }
+            if !skip_end {
+                insert_posix_event(mut evs, mut len, e, false)
+            }
         }
-        let skip_end: bool = s < e && e >= s_next
-        let skip_start: bool = e < s && s >= e_next
-        if !skip_start {
-            insert_posix_event(mut evs, mut len, s, true)
-        }
-        if !skip_end {
-            insert_posix_event(mut evs, mut len, e, false)
-        }
+        s = s_next
+        e = e_next
     }
     (evs, len)
 }
@@ -675,8 +688,8 @@ priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
     let year: i32 = std.time.civil_from_days(std.i64.div_floor(rem, SECS_PER_DAY)).year
     let (evs, ev_len) = posix_events_for_years(d, p.std_info.offset_secs, year - 2i32, year + 2i32)
 
-    let first_match: Option<ZoneInfo> = .None
-    let last_match: Option<ZoneInfo> = .None
+    let first_is_dst: Option<bool> = .None
+    let last_is_dst: Option<bool> = .None
     let gap_res: Option<LocalResolve> = .None
 
     let std_off: i32 = p.std_info.offset_secs
@@ -688,7 +701,6 @@ priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
         let b_inf: bool = i == ev_len
         let b: i64 = if b_inf { 0i64 } else { evs[i].t }
         let off: i32 = if is_dst { dst_off } else { std_off }
-        let info: ZoneInfo = if is_dst { d.info.clone() } else { p.std_info.clone() }
 
         // Check spring-forward gap right at transition `a`
         if i >= 2u64 {
@@ -699,9 +711,10 @@ priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
                 let hi_gap: i64 = a + off.to_i64()
                 if rem >= lo_gap && rem < hi_gap {
                     let prev_info: ZoneInfo = if prev_is_dst { d.info.clone() } else { p.std_info.clone() }
+                    let cur_info: ZoneInfo = if is_dst { d.info.clone() } else { p.std_info.clone() }
                     gap_res = .Some(.Gap {
                         before: prev_info,
-                        after: info.clone(),
+                        after: cur_info,
                         gap_secs: off.to_i64() - prev_off.to_i64(),
                     })
                 }
@@ -712,16 +725,18 @@ priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
         let in_start: bool = rem >= a + off.to_i64()
         let in_end: bool = b_inf || rem < b + off.to_i64()
         if in_start && in_end {
-            if first_match is .None {
-                first_match = .Some(info)
+            if first_is_dst is .None {
+                first_is_dst = .Some(is_dst)
             } else {
-                last_match = .Some(info)
+                last_is_dst = .Some(is_dst)
             }
         }
     }
 
-    if first_match is .Some(earlier) {
-        if last_match is .Some(later) {
+    if first_is_dst is .Some(f_dst) {
+        let earlier: ZoneInfo = if f_dst { d.info.clone() } else { p.std_info.clone() }
+        if last_is_dst is .Some(l_dst) {
+            let later: ZoneInfo = if l_dst { d.info.clone() } else { p.std_info.clone() }
             return .Ambiguous { earlier, later }
         }
         return .Unique(earlier)
@@ -733,29 +748,114 @@ priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
 }
 
 // ============================================================================
-// Historical Regime Evaluator (for built-in IANA timezones)
+// Per-Year DST Cache Builder (for zero-overhead `RRuleIter` resolution)
 // ============================================================================
 
-priv fn pick_regime_idx(regimes: Vec<TzRegime>, year: i32) -> u64 {
-    let best: u64 = 0u64
-    for i in 0u64..regimes.len() {
-        if regimes[i].from_year <= year {
-            best = i
+priv fn posix_build_year_cache(p: PosixTz, year: i32) -> TzYearCache {
+    let std_off: i32 = p.std_info.offset_secs
+    let .Some(d) = p.dst else {
+        return TzYearCache { mode: 0u8, year, std_off, dst_off: std_off, start_utc: 0i64, end_utc: 0i64 }
+    }
+    let dst_off: i32 = d.info.offset_secs
+    if dst_off <= std_off {
+        return TzYearCache { mode: 3u8, year, std_off, dst_off, start_utc: 0i64, end_utc: 0i64 }
+    }
+    let s: i64 = rule_utc_secs(year, d.start, std_off)
+    let e: i64 = rule_utc_secs(year, d.end, dst_off)
+    let jan1_utc: i64 = std.time.days_from_civil(std.time.Date {
+        year,
+        month: std.time.Month(1u8),
+        day: std.time.Day(1u8),
+    }) * SECS_PER_DAY
+    let next_jan1_utc: i64 = jan1_utc + (if std.time.is_leap(year) { 366i64 } else { 365i64 }) * SECS_PER_DAY
+    let lo_t: i64 = if s < e { s } else { e }
+    let hi_t: i64 = if s < e { e } else { s }
+    let gap: i64 = dst_off.to_i64() - std_off.to_i64()
+    if lo_t <= jan1_utc + SECS_PER_DAY || hi_t >= next_jan1_utc - SECS_PER_DAY || hi_t - lo_t <= gap + SECS_PER_DAY {
+        return TzYearCache { mode: 3u8, year, std_off, dst_off, start_utc: 0i64, end_utc: 0i64 }
+    }
+    let mode: u8 = if s < e { 1u8 } else { 2u8 }
+    TzYearCache { mode, year, std_off, dst_off, start_utc: s, end_utc: e }
+}
+
+priv fn tz_build_year_cache(tz: Tz, year: i32) -> TzYearCache {
+    match tz.kind {
+        .Utc => TzYearCache { mode: 0u8, year, std_off: 0i32, dst_off: 0i32, start_utc: 0i64, end_utc: 0i64 },
+        .Floating => TzYearCache { mode: 0u8, year, std_off: 0i32, dst_off: 0i32, start_utc: 0i64, end_utc: 0i64 },
+        .Fixed { offset_secs, .. } => TzYearCache { mode: 0u8, year, std_off: offset_secs, dst_off: offset_secs, start_utc: 0i64, end_utc: 0i64 },
+        .Builtin(id) => {
+            let r: BuiltinRule = builtin_rule_for_year(id, year)
+            if !r.has_dst {
+                return TzYearCache { mode: 0u8, year, std_off: r.std_off, dst_off: r.std_off, start_utc: 0i64, end_utc: 0i64 }
+            }
+            let s: i64 = rule_mwd_utc(year, r.start_month, r.start_week, r.start_wd, r.start_time.to_i64(), r.std_off)
+            let e: i64 = rule_mwd_utc(year, r.end_month, r.end_week, r.end_wd, r.end_time.to_i64(), r.dst_off)
+            let mode: u8 = if s < e { 1u8 } else { 2u8 }
+            TzYearCache { mode, year, std_off: r.std_off, dst_off: r.dst_off, start_utc: s, end_utc: e }
+        }
+        .Posix(p) => posix_build_year_cache(p, year),
+        .Tzif(d) => {
+            let n: u64 = d.transitions.len()
+            if n == 0u64 {
+                return match d.footer {
+                    .Some(f) => posix_build_year_cache(f, year),
+                    .None => {
+                        let off: i32 = d.types[0u64].offset_secs
+                        TzYearCache { mode: 0u8, year, std_off: off, dst_off: off, start_utc: 0i64, end_utc: 0i64 }
+                    }
+                }
+            }
+            if d.footer is .Some(f) {
+                let jan1_local: i64 = std.time.days_from_civil(std.time.Date {
+                    year,
+                    month: std.time.Month(1u8),
+                    day: std.time.Day(1u8),
+                }) * SECS_PER_DAY
+                if jan1_local - d.max_abs_offset > d.transitions[n - 1u64] {
+                    return posix_build_year_cache(f, year)
+                }
+            }
+            TzYearCache { mode: 3u8, year, std_off: 0i32, dst_off: 0i32, start_utc: 0i64, end_utc: 0i64 }
         }
     }
-    best
 }
 
-priv fn regimes_offset_at(regimes: Vec<TzRegime>, unix_secs: i64) -> ZoneInfo {
-    let year: i32 = std.time.civil_from_days(std.i64.div_floor(unix_secs, SECS_PER_DAY)).year
-    let idx: u64 = pick_regime_idx(regimes, year)
-    posix_offset_at(regimes[idx].posix, unix_secs)
-}
-
-priv fn regimes_resolve_local(regimes: Vec<TzRegime>, local_unix_secs: i64) -> LocalResolve {
-    let year: i32 = std.time.civil_from_days(std.i64.div_floor(local_unix_secs, SECS_PER_DAY)).year
-    let idx: u64 = pick_regime_idx(regimes, year)
-    posix_resolve_local(regimes[idx].posix, local_unix_secs)
+/// Fast-path lenient offset lookup using a precomputed [[TzYearCache]] (`mode < 3`).
+/// Returns `(active_offset_secs, utc_timestamp, is_spring_forward_gap)`.
+@inline
+priv fn tz_cache_lenient_offset(c: TzYearCache, local_secs: i64) -> (i32, i64, bool) {
+    if c.mode == 0u8 {
+        return (c.std_off, local_secs - c.std_off.to_i64(), false)
+    }
+    if c.mode == 1u8 {
+        let s_lo: i64 = c.start_utc + c.std_off.to_i64()
+        if local_secs < s_lo {
+            return (c.std_off, local_secs - c.std_off.to_i64(), false)
+        }
+        let s_hi: i64 = c.start_utc + c.dst_off.to_i64()
+        if local_secs < s_hi {
+            return (c.dst_off, local_secs - c.std_off.to_i64(), true)
+        }
+        let e_hi: i64 = c.end_utc + c.dst_off.to_i64()
+        if local_secs < e_hi {
+            return (c.dst_off, local_secs - c.dst_off.to_i64(), false)
+        }
+        return (c.std_off, local_secs - c.std_off.to_i64(), false)
+    }
+    // mode == 2: Southern hemisphere DST (`end_utc < start_utc`)
+    let e_hi: i64 = c.end_utc + c.dst_off.to_i64()
+    if local_secs < e_hi {
+        return (c.dst_off, local_secs - c.dst_off.to_i64(), false)
+    }
+    let s_lo: i64 = c.start_utc + c.std_off.to_i64()
+    if local_secs < s_lo {
+        return (c.std_off, local_secs - c.std_off.to_i64(), false)
+    }
+    let s_hi: i64 = c.start_utc + c.dst_off.to_i64()
+    if local_secs < s_hi {
+        return (c.dst_off, local_secs - c.std_off.to_i64(), true)
+    }
+    (c.dst_off, local_secs - c.dst_off.to_i64(), false)
 }
 
 // ============================================================================
@@ -990,48 +1090,64 @@ priv fn tzif_resolve_local(d: TzifData, local_unix_secs: i64) -> LocalResolve {
     }
     let lo: i64 = local_unix_secs - d.max_abs_offset
     let hi: i64 = local_unix_secs + d.max_abs_offset
-    let first_match: Option<ZoneInfo> = .None
-    let last_match: Option<ZoneInfo> = .None
+
+    // Binary search for the first transition >= lo (O(log N) instead of O(N))
+    let b_lo: u64 = 0u64
+    let b_hi: u64 = n
+    while b_lo < b_hi {
+        let mid: u64 = b_lo + (b_hi - b_lo) / 2u64
+        if d.transitions[mid] < lo {
+            b_lo = mid + 1u64
+        } else {
+            b_hi = mid
+        }
+    }
+
+    let first_idx: Option<u64> = .None
+    let last_idx: Option<u64> = .None
     let gap_res: Option<LocalResolve> = .None
 
     let has_footer: bool = d.footer is .Some(_)
     let count: u64 = if has_footer { n } else { n + 1u64 }
-    for k in 0u64..count {
+    let k: u64 = b_lo
+    while k < count {
         let a_inf: bool = k == 0u64
         let a: i64 = if a_inf { 0i64 } else { d.transitions[k - 1u64] }
         let b_inf: bool = k == n
         let b: i64 = if b_inf { 0i64 } else { d.transitions[k] }
-        if !b_inf && b < lo { continue }
         if !a_inf && a > hi { break }
 
         let idx: u64 = if k == 0u64 { 0u64 } else { d.transition_types[k - 1u64].to_u64() }
-        let info: ZoneInfo = d.types[idx].clone()
-        let off: i64 = info.offset_secs.to_i64()
+        let off: i64 = d.types[idx].offset_secs.to_i64()
 
         if !a_inf {
             let pidx: u64 = if k == 1u64 { 0u64 } else { d.transition_types[k - 2u64].to_u64() }
-            let pinfo: ZoneInfo = d.types[pidx].clone()
-            let poff: i64 = pinfo.offset_secs.to_i64()
+            let poff: i64 = d.types[pidx].offset_secs.to_i64()
             if off > poff && local_unix_secs >= a + poff && local_unix_secs < a + off {
-                gap_res = .Some(.Gap { before: pinfo, after: info.clone(), gap_secs: off - poff })
+                gap_res = .Some(.Gap {
+                    before: d.types[pidx].clone(),
+                    after: d.types[idx].clone(),
+                    gap_secs: off - poff,
+                })
             }
         }
         let in_start: bool = a_inf || local_unix_secs >= a + off
         let in_end: bool = b_inf || local_unix_secs < b + off
         if in_start && in_end {
-            if first_match is .None {
-                first_match = .Some(info)
+            if first_idx is .None {
+                first_idx = .Some(idx)
             } else {
-                last_match = .Some(info)
+                last_idx = .Some(idx)
             }
         }
+        k += 1u64
     }
 
-    if first_match is .Some(earlier) {
-        if last_match is .Some(later) {
-            return .Ambiguous { earlier, later }
+    if first_idx is .Some(fi) {
+        if last_idx is .Some(li) {
+            return .Ambiguous { earlier: d.types[fi].clone(), later: d.types[li].clone() }
         }
-        return .Unique(earlier)
+        return .Unique(d.types[fi].clone())
     }
     if gap_res is .Some(g) {
         return g
@@ -1043,78 +1159,254 @@ priv fn tzif_resolve_local(d: TzifData, local_unix_secs: i64) -> LocalResolve {
 }
 
 // ============================================================================
-// Built-in Pure IANA Timezone Database (historical + modern DST rules)
+// Built-in Pure IANA Timezone Database (zero-allocation static rule registry)
 // ============================================================================
 
-priv struct RegimeSpecs {
-    priv std_spec: str
-    priv pre_spec: str
-    priv post_spec: str
+priv const BUILTIN_US_EASTERN: u8 = 0u8
+priv const BUILTIN_US_CENTRAL: u8 = 1u8
+priv const BUILTIN_US_MOUNTAIN: u8 = 2u8
+priv const BUILTIN_US_PACIFIC: u8 = 3u8
+priv const BUILTIN_US_ALASKA: u8 = 4u8
+priv const BUILTIN_US_ATLANTIC: u8 = 5u8
+priv const BUILTIN_US_NEWFOUNDLAND: u8 = 6u8
+priv const BUILTIN_SAO_PAULO: u8 = 7u8
+priv const BUILTIN_SANTIAGO: u8 = 8u8
+priv const BUILTIN_EU_LONDON: u8 = 9u8
+priv const BUILTIN_EU_DUBLIN: u8 = 10u8
+priv const BUILTIN_EU_LISBON: u8 = 11u8
+priv const BUILTIN_EU_CET: u8 = 12u8
+priv const BUILTIN_EU_EET: u8 = 13u8
+priv const BUILTIN_JERUSALEM: u8 = 14u8
+priv const BUILTIN_ADELAIDE: u8 = 15u8
+priv const BUILTIN_SYDNEY: u8 = 16u8
+priv const BUILTIN_AUCKLAND: u8 = 17u8
+priv const BUILTIN_CHATHAM: u8 = 18u8
+
+@derive(Copy)
+priv struct BuiltinRule {
+    priv std_off: i32
+    priv dst_off: i32
+    priv has_dst: bool
+    priv start_month: u8
+    priv start_week: u8
+    priv start_wd: u8
+    priv end_month: u8
+    priv end_week: u8
+    priv end_wd: u8
+    priv start_time: i32
+    priv end_time: i32
 }
 
-priv fn must_posix(spec: str) -> PosixTz {
-    try {
-        parse_posix_tz_str(spec)?
-    } catch {
-        ParseError.InvalidTimezone(_) => PosixTz {
-            raw: "UTC0",
-            std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
-            dst: .None,
+@inline
+priv fn make_us_rule(std_off: i32, year: i32) -> BuiltinRule {
+    if year < 1967i32 {
+        return BuiltinRule {
+            std_off, dst_off: std_off, has_dst: false,
+            start_month: 0u8, start_week: 0u8, start_wd: 0u8,
+            end_month: 0u8, end_week: 0u8, end_wd: 0u8,
+            start_time: 0i32, end_time: 0i32,
         }
-        ParseError.InvalidDateTime { .. }
-        | ParseError.InvalidDateTimeFormat(_)
-        | ParseError.InvalidDateTimeInTimezone { .. }
-        | ParseError.AmbiguousDateTimeInTimezone { .. }
-        | ParseError.InvalidFrequency(_)
-        | ParseError.InvalidWeekday(_)
-        | ParseError.InvalidWeekdayStart(_)
-        | ParseError.InvalidInterval(_)
-        | ParseError.InvalidCount(_)
-        | ParseError.InvalidByHour(_)
-        | ParseError.InvalidByMinute(_)
-        | ParseError.InvalidBySecond(_)
-        | ParseError.InvalidByMonth(_)
-        | ParseError.InvalidByMonthDay(_)
-        | ParseError.InvalidByYearDay(_)
-        | ParseError.InvalidByWeekNo(_)
-        | ParseError.InvalidBySetPos(_)
-        | ParseError.InvalidByEaster(_)
-        | ParseError.MissingProperty(_)
-        | ParseError.InvalidParameterFormat(_)
-        | ParseError.UnrecognizedParameter(_)
-        | ParseError.DuplicateProperty(_)
-        | ParseError.MissingStartDate
-        | ParseError.MissingDateGenerationRules
-        | ParseError.PropertyParametersNotSupported(_)
-        | ParseError.UnrecognizedPropertyName(_)
-        | ParseError.ParameterValueMismatch { .. } => PosixTz {
-            raw: "UTC0",
-            std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
-            dst: .None,
+    }
+    if year < 2007i32 {
+        return BuiltinRule {
+            std_off, dst_off: std_off + 3600i32, has_dst: true,
+            start_month: 4u8, start_week: 1u8, start_wd: 0u8,
+            end_month: 10u8, end_week: 5u8, end_wd: 0u8,
+            start_time: 7200i32, end_time: 7200i32,
+        }
+    }
+    BuiltinRule {
+        std_off, dst_off: std_off + 3600i32, has_dst: true,
+        start_month: 3u8, start_week: 2u8, start_wd: 0u8,
+        end_month: 11u8, end_week: 1u8, end_wd: 0u8,
+        start_time: 7200i32, end_time: 7200i32,
+    }
+}
+
+@inline
+priv fn make_eu_rule(
+    std_off: i32,
+    year: i32,
+    pre_end_m: u8,
+    pre_end_w: u8,
+    start_t: i32,
+    end_t: i32,
+) -> BuiltinRule {
+    if year < 1981i32 {
+        return BuiltinRule {
+            std_off, dst_off: std_off, has_dst: false,
+            start_month: 0u8, start_week: 0u8, start_wd: 0u8,
+            end_month: 0u8, end_week: 0u8, end_wd: 0u8,
+            start_time: 0i32, end_time: 0i32,
+        }
+    }
+    if year < 1996i32 {
+        return BuiltinRule {
+            std_off, dst_off: std_off + 3600i32, has_dst: true,
+            start_month: 3u8, start_week: 5u8, start_wd: 0u8,
+            end_month: pre_end_m, end_week: pre_end_w, end_wd: 0u8,
+            start_time: start_t, end_time: end_t,
+        }
+    }
+    BuiltinRule {
+        std_off, dst_off: std_off + 3600i32, has_dst: true,
+        start_month: 3u8, start_week: 5u8, start_wd: 0u8,
+        end_month: 10u8, end_week: 5u8, end_wd: 0u8,
+        start_time: start_t, end_time: end_t,
+    }
+}
+
+priv fn builtin_rule_for_year(id: u8, year: i32) -> BuiltinRule {
+    match id {
+        0u8 => make_us_rule(-18000i32, year),
+        1u8 => make_us_rule(-21600i32, year),
+        2u8 => make_us_rule(-25200i32, year),
+        3u8 => make_us_rule(-28800i32, year),
+        4u8 => make_us_rule(-32400i32, year),
+        5u8 => make_us_rule(-14400i32, year),
+        6u8 => make_us_rule(-12600i32, year),
+        7u8 => {
+            if year >= 2008i32 && year < 2019i32 {
+                BuiltinRule {
+                    std_off: -10800i32, dst_off: -7200i32, has_dst: true,
+                    start_month: 10u8, start_week: 3u8, start_wd: 0u8,
+                    end_month: 2u8, end_week: 3u8, end_wd: 0u8,
+                    start_time: 0i32, end_time: 0i32,
+                }
+            } else {
+                BuiltinRule {
+                    std_off: -10800i32, dst_off: -10800i32, has_dst: false,
+                    start_month: 0u8, start_week: 0u8, start_wd: 0u8,
+                    end_month: 0u8, end_week: 0u8, end_wd: 0u8,
+                    start_time: 0i32, end_time: 0i32,
+                }
+            }
+        }
+        8u8 => BuiltinRule {
+            std_off: -14400i32, dst_off: -10800i32, has_dst: true,
+            start_month: 9u8, start_week: 1u8, start_wd: 6u8,
+            end_month: 4u8, end_week: 1u8, end_wd: 6u8,
+            start_time: 86400i32, end_time: 86400i32,
+        },
+        9u8 => make_eu_rule(0i32, year, 10u8, 4u8, 3600i32, 7200i32),
+        10u8 => make_eu_rule(0i32, year, 10u8, 4u8, 3600i32, 7200i32),
+        11u8 => make_eu_rule(0i32, year, 9u8, 5u8, 3600i32, 7200i32),
+        12u8 => make_eu_rule(3600i32, year, 9u8, 5u8, 7200i32, 10800i32),
+        13u8 => make_eu_rule(7200i32, year, 9u8, 5u8, 10800i32, 14400i32),
+        14u8 => BuiltinRule {
+            std_off: 7200i32, dst_off: 10800i32, has_dst: true,
+            start_month: 3u8, start_week: 4u8, start_wd: 4u8,
+            end_month: 10u8, end_week: 5u8, end_wd: 0u8,
+            start_time: 93600i32, end_time: 7200i32,
+        },
+        15u8 => BuiltinRule {
+            std_off: 34200i32, dst_off: 37800i32, has_dst: true,
+            start_month: 10u8, start_week: 1u8, start_wd: 0u8,
+            end_month: 4u8, end_week: 1u8, end_wd: 0u8,
+            start_time: 7200i32, end_time: 10800i32,
+        },
+        16u8 => BuiltinRule {
+            std_off: 36000i32, dst_off: 39600i32, has_dst: true,
+            start_month: 10u8, start_week: 1u8, start_wd: 0u8,
+            end_month: 4u8, end_week: 1u8, end_wd: 0u8,
+            start_time: 7200i32, end_time: 10800i32,
+        },
+        17u8 => BuiltinRule {
+            std_off: 43200i32, dst_off: 46800i32, has_dst: true,
+            start_month: 9u8, start_week: 5u8, start_wd: 0u8,
+            end_month: 4u8, end_week: 1u8, end_wd: 0u8,
+            start_time: 7200i32, end_time: 10800i32,
+        },
+        _ => BuiltinRule {
+            std_off: 45900i32, dst_off: 49500i32, has_dst: true,
+            start_month: 9u8, start_week: 5u8, start_wd: 0u8,
+            end_month: 4u8, end_week: 1u8, end_wd: 0u8,
+            start_time: 9900i32, end_time: 13500i32,
         },
     }
 }
 
-priv fn make_us_zone(name: str, specs: RegimeSpecs) -> Tz {
-    let rs: Vec<TzRegime> = [
-        TzRegime { from_year: -10000i32, posix: must_posix(specs.std_spec) },
-        TzRegime { from_year: 1967i32, posix: must_posix(specs.pre_spec) },
-        TzRegime { from_year: 2007i32, posix: must_posix(specs.post_spec) },
-    ]
-    Tz { name: name.clone(), kind: .Regimes(rs) }
+priv fn builtin_abbrevs(id: u8) -> (str, str) {
+    match id {
+        0u8 => ("EST", "EDT"),
+        1u8 => ("CST", "CDT"),
+        2u8 => ("MST", "MDT"),
+        3u8 => ("PST", "PDT"),
+        4u8 => ("AKST", "AKDT"),
+        5u8 => ("AST", "ADT"),
+        6u8 => ("NST", "NDT"),
+        7u8 => ("-03", "-02"),
+        8u8 => ("-04", "-03"),
+        9u8 => ("GMT", "BST"),
+        10u8 => ("GMT", "IST"),
+        11u8 => ("WET", "WEST"),
+        12u8 => ("CET", "CEST"),
+        13u8 => ("EET", "EEST"),
+        14u8 => ("IST", "IDT"),
+        15u8 => ("ACST", "ACDT"),
+        16u8 => ("AEST", "AEDT"),
+        17u8 => ("NZST", "NZDT"),
+        _ => ("+1245", "+1345"),
+    }
 }
 
-priv fn make_eu_zone(name: str, specs: RegimeSpecs) -> Tz {
-    let rs: Vec<TzRegime> = [
-        TzRegime { from_year: -10000i32, posix: must_posix(specs.std_spec) },
-        TzRegime { from_year: 1981i32, posix: must_posix(specs.pre_spec) },
-        TzRegime { from_year: 1996i32, posix: must_posix(specs.post_spec) },
-    ]
-    Tz { name: name.clone(), kind: .Regimes(rs) }
+priv fn builtin_offset_at(id: u8, unix_secs: i64) -> ZoneInfo {
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(unix_secs, SECS_PER_DAY)).year
+    let r: BuiltinRule = builtin_rule_for_year(id, year)
+    let (std_ab, dst_ab) = builtin_abbrevs(id)
+    if !r.has_dst {
+        return ZoneInfo { offset_secs: r.std_off, is_dst: false, abbrev: std_ab }
+    }
+    let s: i64 = rule_mwd_utc(year, r.start_month, r.start_week, r.start_wd, r.start_time.to_i64(), r.std_off)
+    let e: i64 = rule_mwd_utc(year, r.end_month, r.end_week, r.end_wd, r.end_time.to_i64(), r.dst_off)
+    let in_dst: bool = if s < e {
+        unix_secs >= s && unix_secs < e
+    } else {
+        unix_secs < e || unix_secs >= s
+    }
+    if in_dst {
+        ZoneInfo { offset_secs: r.dst_off, is_dst: true, abbrev: dst_ab }
+    } else {
+        ZoneInfo { offset_secs: r.std_off, is_dst: false, abbrev: std_ab }
+    }
 }
 
-priv fn make_posix_zone(name: str, spec: str) -> Tz {
-    Tz { name: name.clone(), kind: .Posix(must_posix(spec)) }
+priv fn builtin_resolve_local(id: u8, local_unix_secs: i64) -> LocalResolve {
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(local_unix_secs, SECS_PER_DAY)).year
+    let r: BuiltinRule = builtin_rule_for_year(id, year)
+    let (std_ab, dst_ab) = builtin_abbrevs(id)
+    if !r.has_dst {
+        return .Unique(ZoneInfo { offset_secs: r.std_off, is_dst: false, abbrev: std_ab })
+    }
+    let s: i64 = rule_mwd_utc(year, r.start_month, r.start_week, r.start_wd, r.start_time.to_i64(), r.std_off)
+    let e: i64 = rule_mwd_utc(year, r.end_month, r.end_week, r.end_wd, r.end_time.to_i64(), r.dst_off)
+    let std_info = ZoneInfo { offset_secs: r.std_off, is_dst: false, abbrev: std_ab }
+    let dst_info = ZoneInfo { offset_secs: r.dst_off, is_dst: true, abbrev: dst_ab }
+    let s_lo: i64 = s + r.std_off.to_i64()
+    let s_hi: i64 = s + r.dst_off.to_i64()
+    let e_lo: i64 = e + r.std_off.to_i64()
+    let e_hi: i64 = e + r.dst_off.to_i64()
+    if s < e {
+        if local_unix_secs < s_lo { return .Unique(std_info) }
+        if local_unix_secs < s_hi {
+            return .Gap { before: std_info, after: dst_info, gap_secs: r.dst_off.to_i64() - r.std_off.to_i64() }
+        }
+        if local_unix_secs < e_lo { return .Unique(dst_info) }
+        if local_unix_secs < e_hi { return .Ambiguous { earlier: dst_info, later: std_info } }
+        return .Unique(std_info)
+    }
+    // Southern hemisphere: e < s
+    if local_unix_secs < e_lo { return .Unique(dst_info) }
+    if local_unix_secs < e_hi { return .Ambiguous { earlier: dst_info, later: std_info } }
+    if local_unix_secs < s_lo { return .Unique(std_info) }
+    if local_unix_secs < s_hi {
+        return .Gap { before: std_info, after: dst_info, gap_secs: r.dst_off.to_i64() - r.std_off.to_i64() }
+    }
+    .Unique(dst_info)
+}
+
+priv fn make_builtin_zone(name: str, id: u8) -> Tz {
+    Tz { name: name.clone(), kind: .Builtin(id) }
 }
 
 priv fn make_fixed_zone(name: str, offset_secs: i32, abbrev: str) -> Tz {
@@ -1122,36 +1414,36 @@ priv fn make_fixed_zone(name: str, offset_secs: i32, abbrev: str) -> Tz {
 }
 
 priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
-    // --- North America (US & Canada with 1987-2006 vs 2007+ DST history) ---
+    // --- North America (US & Canada with 1967-2006 vs 2007+ DST history) ---
     if name == "America/New_York" || name == "US/Eastern" || name == "America/Toronto"
         || name == "America/Detroit" || name == "America/Indiana/Indianapolis"
         || name == "America/Montreal" || name == "America/Nassau" || name == "EST5EDT"
     {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "EST5", pre_spec: "EST5EDT,M4.1.0/2,M10.5.0/2", post_spec: "EST5EDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_EASTERN))
     }
     if name == "America/Chicago" || name == "US/Central" || name == "America/Winnipeg"
         || name == "America/Menominee" || name == "CST6CDT"
     {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "CST6", pre_spec: "CST6CDT,M4.1.0/2,M10.5.0/2", post_spec: "CST6CDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_CENTRAL))
     }
     if name == "America/Denver" || name == "US/Mountain" || name == "America/Edmonton"
         || name == "America/Boise" || name == "MST7MDT"
     {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "MST7", pre_spec: "MST7MDT,M4.1.0/2,M10.5.0/2", post_spec: "MST7MDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_MOUNTAIN))
     }
     if name == "America/Los_Angeles" || name == "America/Vancouver" || name == "US/Pacific"
         || name == "America/Tijuana" || name == "PST8PDT"
     {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "PST8", pre_spec: "PST8PDT,M4.1.0/2,M10.5.0/2", post_spec: "PST8PDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_PACIFIC))
     }
     if name == "America/Anchorage" || name == "US/Alaska" || name == "America/Juneau" {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "AKST9", pre_spec: "AKST9AKDT,M4.1.0/2,M10.5.0/2", post_spec: "AKST9AKDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_ALASKA))
     }
     if name == "America/Halifax" || name == "Canada/Atlantic" || name == "Atlantic/Bermuda" {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "AST4", pre_spec: "AST4ADT,M4.1.0/2,M10.5.0/2", post_spec: "AST4ADT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_ATLANTIC))
     }
     if name == "America/St_Johns" || name == "Canada/Newfoundland" {
-        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "NST3:30", pre_spec: "NST3:30NDT,M4.1.0/2,M10.5.0/2", post_spec: "NST3:30NDT,M3.2.0/2,M11.1.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_US_NEWFOUNDLAND))
     }
     if name == "America/Phoenix" || name == "America/Hermosillo" || name == "US/Arizona" || name == "MST" {
         return .Some(make_fixed_zone(name, -25200i32, "MST"))
@@ -1177,13 +1469,7 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
 
     // --- South America ---
     if name == "America/Sao_Paulo" || name == "Brazil/East" {
-        // Brazil used DST through Feb 2019, then fixed UTC-3 from 2019 onward.
-        let rs: Vec<TzRegime> = [
-            TzRegime { from_year: -10000i32, posix: must_posix("<-03>3") },
-            TzRegime { from_year: 2008i32, posix: must_posix("<-03>3<-02>,M10.3.0/0,M2.3.0/0") },
-            TzRegime { from_year: 2019i32, posix: must_posix("<-03>3") },
-        ]
-        return .Some(Tz { name: name.clone(), kind: .Regimes(rs) })
+        return .Some(make_builtin_zone(name, BUILTIN_SAO_PAULO))
     }
     if name == "America/Argentina/Buenos_Aires" || name == "America/Buenos_Aires"
         || name == "America/Montevideo" || name == "America/Fortaleza" || name == "America/Recife"
@@ -1192,7 +1478,7 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
         return .Some(make_fixed_zone(name, -10800i32, "-03"))
     }
     if name == "America/Santiago" {
-        return .Some(make_posix_zone(name, "<-04>4<-03>,M9.1.6/24,M4.1.6/24"))
+        return .Some(make_builtin_zone(name, BUILTIN_SANTIAGO))
     }
     if name == "America/Noronha" {
         return .Some(make_fixed_zone(name, -7200i32, "-02"))
@@ -1202,13 +1488,13 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
     if name == "Europe/London" || name == "Europe/Belfast" || name == "GB" || name == "Europe/Guernsey"
         || name == "Europe/Jersey" || name == "Europe/Isle_of_Man"
     {
-        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "GMT0", pre_spec: "GMT0BST,M3.5.0/1,M10.4.0/2", post_spec: "GMT0BST,M3.5.0/1,M10.5.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_EU_LONDON))
     }
     if name == "Europe/Dublin" || name == "Eire" {
-        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "GMT0", pre_spec: "GMT0IST,M3.5.0/1,M10.4.0/2", post_spec: "GMT0IST,M3.5.0/1,M10.5.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_EU_DUBLIN))
     }
     if name == "Europe/Lisbon" || name == "Atlantic/Canary" || name == "Atlantic/Madeira" || name == "WET" {
-        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "WET0", pre_spec: "WET0WEST,M3.5.0/1,M9.5.0/2", post_spec: "WET0WEST,M3.5.0/1,M10.5.0/2" }))
+        return .Some(make_builtin_zone(name, BUILTIN_EU_LISBON))
     }
     if name == "Atlantic/Reykjavik" || name == "Africa/Abidjan" || name == "Africa/Accra" {
         return .Some(make_fixed_zone(name, 0i32, "GMT"))
@@ -1222,14 +1508,14 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
         || name == "Europe/Bratislava" || name == "Europe/Malta" || name == "Europe/Monaco"
         || name == "CET"
     {
-        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "CET-1", pre_spec: "CET-1CEST,M3.5.0/2,M9.5.0/3", post_spec: "CET-1CEST,M3.5.0/2,M10.5.0/3" }))
+        return .Some(make_builtin_zone(name, BUILTIN_EU_CET))
     }
     if name == "Europe/Athens" || name == "Europe/Helsinki" || name == "Europe/Bucharest"
         || name == "Europe/Sofia" || name == "Europe/Tallinn" || name == "Europe/Riga"
         || name == "Europe/Vilnius" || name == "Europe/Kyiv" || name == "Europe/Kiev"
         || name == "Europe/Chisinau" || name == "Asia/Nicosia" || name == "EET"
     {
-        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "EET-2", pre_spec: "EET-2EEST,M3.5.0/3,M9.5.0/4", post_spec: "EET-2EEST,M3.5.0/3,M10.5.0/4" }))
+        return .Some(make_builtin_zone(name, BUILTIN_EU_EET))
     }
     if name == "Europe/Moscow" || name == "Europe/Minsk" || name == "Europe/Istanbul" || name == "Asia/Istanbul" {
         return .Some(make_fixed_zone(name, 10800i32, "+03"))
@@ -1246,7 +1532,7 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
         return .Some(make_fixed_zone(name, 10800i32, "+03"))
     }
     if name == "Asia/Jerusalem" || name == "Asia/Tel_Aviv" {
-        return .Some(make_posix_zone(name, "IST-2IDT,M3.4.4/26,M10.5.0/2"))
+        return .Some(make_builtin_zone(name, BUILTIN_JERUSALEM))
     }
     if name == "Asia/Tehran" {
         return .Some(make_fixed_zone(name, 12600i32, "+0330"))
@@ -1292,7 +1578,7 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
         return .Some(make_fixed_zone(name, 34200i32, "ACST"))
     }
     if name == "Australia/Adelaide" {
-        return .Some(make_posix_zone(name, "ACST-9:30ACDT,M10.1.0/2,M4.1.0/3"))
+        return .Some(make_builtin_zone(name, BUILTIN_ADELAIDE))
     }
     if name == "Australia/Brisbane" || name == "Australia/Lindeman" {
         return .Some(make_fixed_zone(name, 36000i32, "AEST"))
@@ -1300,13 +1586,13 @@ priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
     if name == "Australia/Sydney" || name == "Australia/Melbourne" || name == "Australia/Hobart"
         || name == "Australia/Canberra" || name == "Australia/Currie"
     {
-        return .Some(make_posix_zone(name, "AEST-10AEDT,M10.1.0/2,M4.1.0/3"))
+        return .Some(make_builtin_zone(name, BUILTIN_SYDNEY))
     }
     if name == "Pacific/Auckland" || name == "NZ" {
-        return .Some(make_posix_zone(name, "NZST-12NZDT,M9.5.0/2,M4.1.0/3"))
+        return .Some(make_builtin_zone(name, BUILTIN_AUCKLAND))
     }
     if name == "Pacific/Chatham" {
-        return .Some(make_posix_zone(name, "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45"))
+        return .Some(make_builtin_zone(name, BUILTIN_CHATHAM))
     }
     if name == "Pacific/Fiji" {
         return .Some(make_fixed_zone(name, 43200i32, "+12"))
