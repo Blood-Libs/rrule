@@ -1,0 +1,648 @@
+/// Hand-written, zero-regex RFC 5545 parser for `RRULE`, `EXRULE`, `DTSTART`, `RDATE`, `EXDATE`,
+/// and multi-line `RRuleSet` specifications (with RFC 5545 §3.1 line unfolding).
+namespace rrule
+
+@derive(Copy, Eq)
+priv enum PropName {
+    DtStart
+    RRule
+    ExRule
+    RDate
+    ExDate
+}
+
+priv fn PropName.to_str(p: PropName) -> str {
+    match p {
+        .DtStart => "DTSTART",
+        .RRule => "RRULE",
+        .ExRule => "EXRULE",
+        .RDate => "RDATE",
+        .ExDate => "EXDATE",
+    }
+}
+
+priv fn parse_prop_name(s: str) -> PropName fails { ParseError } {
+    if std.text.eq_ignore_ascii_case(s, "DTSTART") { return .DtStart }
+    if std.text.eq_ignore_ascii_case(s, "RRULE") { return .RRule }
+    if std.text.eq_ignore_ascii_case(s, "EXRULE") { return .ExRule }
+    if std.text.eq_ignore_ascii_case(s, "RDATE") { return .RDate }
+    if std.text.eq_ignore_ascii_case(s, "EXDATE") { return .ExDate }
+    fail ParseError.UnrecognizedPropertyName(s.clone())
+}
+
+priv struct ContentLineRaw {
+    priv name: PropName
+    priv params: Option<str>
+    priv value: str
+}
+
+priv struct ParsedStartLine {
+    priv datetime: DateTime
+    priv is_date_only: bool
+}
+
+priv enum ParsedContentLine {
+    RRule(RRule)
+    ExRule(RRule)
+    RDate(Vec<DateTime>)
+    ExDate(Vec<DateTime>)
+}
+
+priv struct ParsedGrammar {
+    priv start: Option<ParsedStartLine>
+    priv lines: Vec<ParsedContentLine>
+}
+
+/// Parses a single RFC 5545 `RRULE` string (either `"RRULE:FREQ=..."` or bare `"FREQ=..."`).
+pub fn RRule.parse(s: str) -> RRule fails { RRuleError } {
+    try {
+        let unfolded: str = unfold_ical_lines(s)
+        let trimmed: str = unfolded.trim()
+        let line: ContentLineRaw = split_content_line(trimmed)?
+        if line.name != .RRule && line.name != .ExRule {
+            fail ParseError.UnrecognizedPropertyName(line.name.to_str())
+        }
+        parse_rule_content_line(line)?
+    } catch {
+        e => fail RRuleError.Parse(e),
+    }
+}
+
+/// Unfolds RFC 5545 §3.1 folded lines (`CRLF SPACE`, `CRLF TAB`, `LF SPACE`, `LF TAB`).
+priv fn unfold_ical_lines(input: str) -> str {
+    let bytes: [u8] = input
+    let n: u64 = bytes.len()
+    let out = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        if bytes[i] == '\r' && i + 2u64 < n && bytes[i + 1u64] == '\n' && (bytes[i + 2u64] == ' ' || bytes[i + 2u64] == '\t') {
+            i += 3u64
+            continue
+        }
+        if bytes[i] == '\n' && i + 1u64 < n && (bytes[i + 1u64] == ' ' || bytes[i + 1u64] == '\t') {
+            i += 2u64
+            continue
+        }
+        out.push_byte(bytes[i])
+        i += 1u64
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// Splits an unfolded multi-line string into non-empty lines (handling `\r\n` and `\n`).
+priv fn split_non_empty_lines(input: str) -> Vec<str> {
+    let raw_lines: Vec<str> = input.lines()
+    let out: Vec<str> = []
+    for i in 0u64..raw_lines.len() {
+        let trimmed: str = raw_lines[i].trim()
+        if trimmed.len() > 0u64 {
+            out.push(trimmed)
+        }
+    }
+    out
+}
+
+/// Parses a single content line `PROP[;PARAM=VAL...]:VALUE` or bare `FREQ=...` (defaults to `RRULE`).
+priv fn split_content_line(line: str) -> ContentLineRaw fails { ParseError } {
+    let bytes: [u8] = line
+    let n: u64 = bytes.len()
+    if n == 0u64 {
+        fail ParseError.InvalidParameterFormat("")
+    }
+
+    // Locate first `:` (outside quotes if any)
+    let colon_opt: Option<u64> = find_unquoted_byte(bytes, ':')
+    let .Some(colon_idx) = colon_opt else {
+        // Bare RRULE without `RRULE:` prefix (e.g. `FREQ=DAILY;COUNT=10`)
+        return ContentLineRaw { name: .RRule, params: .None, value: line.clone() }
+    }
+
+    // Check if prefix before `:` starts with `<ALPHA+>[:;]`
+    let head_end: u64 = 0u64
+    while head_end < colon_idx && std.text.is_ascii_alpha(bytes[head_end]) {
+        head_end += 1u64
+    }
+    if head_end == 0u64 {
+        fail ParseError.UnrecognizedPropertyName(std.text.from_utf8_lossy(bytes[0u64..colon_idx]))
+    }
+    if head_end < colon_idx && bytes[head_end] != ';' {
+        // Not a property name (for example `TZID=...:...` or `FREQ=...`)
+        if bytes[head_end] == '=' {
+            return ContentLineRaw { name: .RRule, params: .None, value: line.clone() }
+        }
+        fail ParseError.UnrecognizedPropertyName(std.text.from_utf8_lossy(bytes[0u64..colon_idx]))
+    }
+
+    let prop_str: str = std.text.from_utf8_lossy(bytes[0u64..head_end])
+    let name: PropName = parse_prop_name(prop_str)?
+    let params: Option<str> = if head_end < colon_idx && bytes[head_end] == ';' {
+        let p: str = std.text.from_utf8_lossy(bytes[head_end + 1u64..colon_idx])
+        if p.len() > 0u64 { .Some(p) } else { .None }
+    } else {
+        .None
+    }
+    let val: str = std.text.from_utf8_lossy(bytes[colon_idx + 1u64..n])
+    ContentLineRaw { name, params, value: val }
+}
+
+priv fn find_unquoted_byte(bytes: [u8], needle: u8) -> Option<u64> {
+    let in_quotes: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '"' {
+            in_quotes = !in_quotes
+        } else if !in_quotes && b == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Strips optional surrounding double quotes from a parameter value (`"America/New_York"`).
+priv fn strip_quotes(s: str) -> str {
+    let bytes: [u8] = s
+    if bytes.len() >= 2u64 && bytes[0u64] == '"' && bytes[bytes.len() - 1u64] == '"' {
+        std.text.from_utf8_lossy(bytes[1u64..bytes.len() - 1u64])
+    } else {
+        s.clone()
+    }
+}
+
+priv struct KvEntry {
+    priv key: str
+    priv value: str
+}
+
+priv fn kv_contains(entries: Vec<KvEntry>, key: str) -> bool {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return true
+        }
+    }
+    false
+}
+
+priv fn kv_get(entries: Vec<KvEntry>, key: str) -> Option<str> {
+    for i in 0u64..entries.len() {
+        if entries[i].key == key {
+            return .Some(entries[i].value.clone())
+        }
+    }
+    .None
+}
+
+/// Parses semicolon-separated `KEY=VALUE` pairs into a bounded association list (uppercased keys).
+/// Rejects duplicate keys and requires zero hash randomization (`caps: []`, HashDoS-immune).
+priv fn parse_kv_pairs(raw: str) -> Vec<KvEntry> fails { ParseError } {
+    let entries: Vec<KvEntry> = []
+    let parts: Vec<str> = raw.split(";")
+    for i in 0u64..parts.len() {
+        let item: str = parts[i].trim()
+        if item.len() == 0u64 {
+            continue
+        }
+        let item_b: [u8] = item
+        let eq_opt: Option<u64> = find_unquoted_byte(item_b, '=')
+        let .Some(eq_idx) = eq_opt else {
+            fail ParseError.InvalidParameterFormat(item)
+        }
+        let raw_key: str = std.text.from_utf8_lossy(item_b[0u64..eq_idx]).trim()
+        let key: str = std.text.ascii_upper_str(raw_key)
+        let val: str = strip_quotes(std.text.from_utf8_lossy(item_b[eq_idx + 1u64..item_b.len()]).trim())
+        if kv_contains(entries, key) {
+            fail ParseError.DuplicateProperty(raw_key)
+        }
+        entries.push(KvEntry { key, value: val })
+    }
+    entries
+}
+
+/// Parses an iCalendar `YYYYMMDD`, `YYYYMMDDTHHMMSS`, or `YYYYMMDDTHHMMSSZ` string into a [[DateTime]].
+pub fn parse_ical_datetime(dt: str, tz_opt: Option<Tz>, property: str) -> DateTime fails { ParseError } {
+    let bytes: [u8] = dt
+    let n: u64 = bytes.len()
+    if n != 8u64 && n != 15u64 && n != 16u64 {
+        fail ParseError.InvalidDateTime { value: dt.clone(), property: property.clone() }
+    }
+    let year_u: u64 = parse_ical_digits(bytes, 0u64, 4u64, dt, property)?
+    let month_u: u64 = parse_ical_digits(bytes, 4u64, 2u64, dt, property)?
+    let day_u: u64 = parse_ical_digits(bytes, 6u64, 2u64, dt, property)?
+    let hour_u: u64 = 0u64
+    let min_u: u64 = 0u64
+    let sec_u: u64 = 0u64
+    let is_zulu: bool = false
+
+    if n >= 15u64 {
+        if bytes[8u64] != 'T' && bytes[8u64] != 't' {
+            fail ParseError.InvalidDateTime { value: dt.clone(), property: property.clone() }
+        }
+        hour_u = parse_ical_digits(bytes, 9u64, 2u64, dt, property)?
+        min_u = parse_ical_digits(bytes, 11u64, 2u64, dt, property)?
+        sec_u = parse_ical_digits(bytes, 13u64, 2u64, dt, property)?
+        if n == 16u64 {
+            if bytes[15u64] == 'Z' || bytes[15u64] == 'z' {
+                is_zulu = true
+            } else {
+                fail ParseError.InvalidDateTime { value: dt.clone(), property: property.clone() }
+            }
+        }
+    }
+
+    let eff_tz: Tz = if is_zulu {
+        Tz.utc()
+    } else {
+        match tz_opt {
+            .Some(t) => t.clone(),
+            .None => Tz.floating(),
+        }
+    }
+
+    datetime_from_ymd_hms_for_prop(
+        eff_tz,
+        year_u.to_i32(),
+        month_u.to_u8(),
+        day_u.to_u8(),
+        hour_u.to_u8(),
+        min_u.to_u8(),
+        sec_u.to_u8(),
+        property,
+        dt,
+    )?
+}
+
+priv fn parse_ical_digits(bytes: [u8], at: u64, count: u64, raw: str, property: str) -> u64 fails { ParseError } {
+    if at + count > bytes.len() {
+        fail ParseError.InvalidDateTime { value: raw.clone(), property: property.clone() }
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let ch: u8 = bytes[at + i]
+        if !std.text.is_ascii_digit(ch) {
+            fail ParseError.InvalidDateTime { value: raw.clone(), property: property.clone() }
+        }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    acc
+}
+
+priv fn parse_rule_content_line(line: ContentLineRaw) -> RRule fails { ParseError } {
+    if line.params is .Some(p) {
+        if p.len() > 0u64 {
+            fail ParseError.PropertyParametersNotSupported(p.clone())
+        }
+    }
+    let kv: Vec<KvEntry> = parse_kv_pairs(line.value)?
+
+    // Check every key is a recognized RFC 5545 rule part
+    for i in 0u64..kv.len() {
+        let k: str = kv[i].key.clone()
+        if !is_known_rrule_key(k) {
+            fail ParseError.UnrecognizedParameter(k)
+        }
+    }
+
+    let .Some(freq_s) = kv_get(kv, "FREQ") else {
+        fail ParseError.MissingProperty("FREQ")
+    }
+    let freq: Frequency = Frequency.parse(freq_s)?
+
+    let interval: u16 = match kv_get(kv, "INTERVAL") {
+        .Some(s) => {
+            let .Some(v) = parse_unsigned_bytes(s) else {
+                fail ParseError.InvalidInterval(s)
+            }
+            if v > 65535u64 {
+                fail ParseError.InvalidInterval(s)
+            }
+            v.to_u16()
+        }
+        .None => 1u16,
+    }
+
+    let count: Option<u32> = match kv_get(kv, "COUNT") {
+        .Some(s) => {
+            let .Some(v) = parse_unsigned_bytes(s) else {
+                fail ParseError.InvalidCount(s)
+            }
+            if v > 4_294_967_295u64 {
+                fail ParseError.InvalidCount(s)
+            }
+            .Some(v.to_u32())
+        }
+        .None => .None,
+    }
+
+    let until: Option<DateTime> = match kv_get(kv, "UNTIL") {
+        .Some(s) => .Some(parse_ical_datetime(s, .None, "UNTIL")?),
+        .None => .None,
+    }
+
+    let week_start: Weekday = match kv_get(kv, "WKST") {
+        .Some(s) => match parse_weekday_bytes(s) {
+            .Some(w) => w,
+            .None => fail ParseError.InvalidWeekdayStart(s),
+        }
+        .None => .Mon,
+    }
+
+    let by_set_pos: Vec<i32> = match kv_get(kv, "BYSETPOS") {
+        .Some(s) => parse_i32_list(s)?,
+        .None => [],
+    }
+    let by_month: Vec<u8> = match kv_get(kv, "BYMONTH") {
+        .Some(s) => parse_u8_list_range(s, 1u64, 12u64, .Month)?,
+        .None => [],
+    }
+    let by_month_day: Vec<i8> = match kv_get(kv, "BYMONTHDAY") {
+        .Some(s) => parse_i8_list_range(s, -31i64, 31i64, .MonthDay)?,
+        .None => [],
+    }
+    let by_year_day: Vec<i16> = match kv_get(kv, "BYYEARDAY") {
+        .Some(s) => parse_i16_list_range(s, -366i64, 366i64)?,
+        .None => [],
+    }
+    let by_week_no: Vec<i8> = match kv_get(kv, "BYWEEKNO") {
+        .Some(s) => parse_i8_list_range(s, -53i64, 53i64, .WeekNo)?,
+        .None => [],
+    }
+    let by_weekday: Vec<NWeekday> = match kv_get(kv, "BYDAY") {
+        .Some(s) => {
+            if kv_contains(kv, "BYWEEKDAY") {
+                fail ParseError.DuplicateProperty("BYDAY")
+            }
+            parse_nweekday_list(s)?
+        }
+        .None => match kv_get(kv, "BYWEEKDAY") {
+            .Some(s) => parse_nweekday_list(s)?,
+            .None => [],
+        },
+    }
+    let by_hour: Vec<u8> = match kv_get(kv, "BYHOUR") {
+        .Some(s) => parse_u8_list_range(s, 0u64, 23u64, .Hour)?,
+        .None => [],
+    }
+    let by_minute: Vec<u8> = match kv_get(kv, "BYMINUTE") {
+        .Some(s) => parse_u8_list_range(s, 0u64, 59u64, .Minute)?,
+        .None => [],
+    }
+    let by_second: Vec<u8> = match kv_get(kv, "BYSECOND") {
+        .Some(s) => parse_u8_list_range(s, 0u64, 59u64, .Second)?,
+        .None => [],
+    }
+    let by_easter: Option<i16> = match kv_get(kv, "BYEASTER") {
+        .Some(s) => {
+            let .Some(v) = parse_signed_bytes(s) else {
+                fail ParseError.InvalidByEaster(s)
+            }
+            if v < -366i64 || v > 366i64 {
+                fail ParseError.InvalidByEaster(s)
+            }
+            .Some(v.to_i16())
+        }
+        .None => .None,
+    }
+
+    RRule {
+        freq,
+        interval,
+        count,
+        until,
+        week_start,
+        by_set_pos,
+        by_month,
+        by_month_day,
+        by_year_day,
+        by_week_no,
+        by_weekday,
+        by_hour,
+        by_minute,
+        by_second,
+        by_easter,
+    }
+}
+
+priv fn is_known_rrule_key(k: str) -> bool {
+    k == "FREQ" || k == "UNTIL" || k == "COUNT" || k == "INTERVAL"
+        || k == "BYSECOND" || k == "BYMINUTE" || k == "BYHOUR"
+        || k == "BYDAY" || k == "BYWEEKDAY" || k == "BYMONTHDAY"
+        || k == "BYYEARDAY" || k == "BYWEEKNO" || k == "BYMONTH"
+        || k == "BYSETPOS" || k == "WKST" || k == "BYEASTER"
+}
+
+@derive(Copy)
+priv enum U8ListKind {
+    Month
+    Hour
+    Minute
+    Second
+}
+
+@derive(Copy)
+priv enum I8ListKind {
+    MonthDay
+    WeekNo
+}
+
+priv fn fail_u8_list(kind: U8ListKind, raw: str) -> ParseError {
+    match kind {
+        .Month => .InvalidByMonth(raw.clone()),
+        .Hour => .InvalidByHour(raw.clone()),
+        .Minute => .InvalidByMinute(raw.clone()),
+        .Second => .InvalidBySecond(raw.clone()),
+    }
+}
+
+priv fn fail_i8_list(kind: I8ListKind, raw: str) -> ParseError {
+    match kind {
+        .MonthDay => .InvalidByMonthDay(raw.clone()),
+        .WeekNo => .InvalidByWeekNo(raw.clone()),
+    }
+}
+
+priv fn parse_u8_list_range(raw: str, lo: u64, hi: u64, kind: U8ListKind) -> Vec<u8> fails { ParseError } {
+    if raw.len() == 0u64 {
+        fail fail_u8_list(kind, raw)
+    }
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<u8> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        let .Some(v) = parse_unsigned_bytes(p) else {
+            fail fail_u8_list(kind, raw)
+        }
+        if v < lo || v > hi {
+            fail fail_u8_list(kind, raw)
+        }
+        out.push(v.to_u8())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn parse_i8_list_range(raw: str, lo: i64, hi: i64, kind: I8ListKind) -> Vec<i8> fails { ParseError } {
+    if raw.len() == 0u64 {
+        fail fail_i8_list(kind, raw)
+    }
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<i8> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        let .Some(v) = parse_signed_bytes(p) else {
+            fail fail_i8_list(kind, raw)
+        }
+        if v < lo || v > hi {
+            fail fail_i8_list(kind, raw)
+        }
+        out.push(v.to_i8())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn parse_i16_list_range(raw: str, lo: i64, hi: i64) -> Vec<i16> fails { ParseError } {
+    if raw.len() == 0u64 {
+        fail ParseError.InvalidByYearDay(raw.clone())
+    }
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<i16> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        let .Some(v) = parse_signed_bytes(p) else {
+            fail ParseError.InvalidByYearDay(raw.clone())
+        }
+        if v < lo || v > hi {
+            fail ParseError.InvalidByYearDay(raw.clone())
+        }
+        out.push(v.to_i16())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn parse_i32_list(raw: str) -> Vec<i32> fails { ParseError } {
+    if raw.len() == 0u64 {
+        fail ParseError.InvalidBySetPos(raw.clone())
+    }
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<i32> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        let .Some(v) = parse_signed_bytes(p) else {
+            fail ParseError.InvalidBySetPos(raw.clone())
+        }
+        if v < -2_147_483_648i64 || v > 2_147_483_647i64 {
+            fail ParseError.InvalidBySetPos(raw.clone())
+        }
+        out.push(v.to_i32())
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn parse_nweekday_list(raw: str) -> Vec<NWeekday> fails { ParseError } {
+    if raw.len() == 0u64 {
+        fail ParseError.InvalidWeekday(raw.clone())
+    }
+    let parts: Vec<str> = raw.split(",")
+    let out: Vec<NWeekday> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].trim()
+        out.push(NWeekday.parse(p)?)
+    }
+    out.sort()
+    out.dedup()
+    out
+}
+
+priv fn parse_date_params(params: Option<str>) -> (Option<Tz>, Option<str>) fails { ParseError } {
+    let .Some(p_str) = params else { return (.None, .None) }
+    let kv: Vec<KvEntry> = parse_kv_pairs(p_str)?
+    for i in 0u64..kv.len() {
+        let k: str = kv[i].key.clone()
+        if k != "TZID" && k != "VALUE" {
+            fail ParseError.UnrecognizedParameter(k)
+        }
+    }
+    let tz: Option<Tz> = match kv_get(kv, "TZID") {
+        .Some(tz_name) => .Some(Tz.from_iana(tz_name)?),
+        .None => .None,
+    }
+    let val_param: Option<str> = kv_get(kv, "VALUE")
+    (tz, val_param)
+}
+
+priv fn parse_dtstart_line(line: ContentLineRaw) -> ParsedStartLine fails { ParseError } {
+    let (tz_opt, val_param) = parse_date_params(line.params)?
+    let is_date_only: bool = line.value.len() <= 8u64
+    let actual_kind: str = if is_date_only { "DATE" } else { "DATE-TIME" }
+    if val_param is .Some(vp) {
+        if !std.text.eq_ignore_ascii_case(vp, actual_kind) {
+            fail ParseError.ParameterValueMismatch {
+                parameter: "VALUE",
+                expected: vp,
+                found: actual_kind,
+            }
+        }
+    }
+    let dt: DateTime = parse_ical_datetime(line.value, tz_opt, "DTSTART")?
+    ParsedStartLine { datetime: dt, is_date_only }
+}
+
+priv fn parse_date_list_line(line: ContentLineRaw) -> Vec<DateTime> fails { ParseError } {
+    let (tz_opt, _val_param) = parse_date_params(line.params)?
+    let prop_name: str = line.name.to_str()
+    let parts: Vec<str> = line.value.split(",")
+    let out: Vec<DateTime> = []
+    for i in 0u64..parts.len() {
+        let item: str = parts[i].trim()
+        if item.len() == 0u64 {
+            continue
+        }
+        out.push(parse_ical_datetime(item, tz_opt, prop_name)?)
+    }
+    out
+}
+
+/// Parses a complete multi-line iCalendar recurrence block into a [[ParsedGrammar]].
+priv fn parse_grammar(input: str) -> ParsedGrammar fails { ParseError } {
+    let unfolded: str = unfold_ical_lines(input)
+    let raw_lines: Vec<str> = split_non_empty_lines(unfolded)
+    let start: Option<ParsedStartLine> = .None
+    let lines: Vec<ParsedContentLine> = []
+    let has_gen: bool = false
+
+    for i in 0u64..raw_lines.len() {
+        let cap: ContentLineRaw = split_content_line(raw_lines[i])?
+        match cap.name {
+            .DtStart => {
+                if start is .Some(_) {
+                    fail ParseError.DuplicateProperty("DTSTART")
+                }
+                start = .Some(parse_dtstart_line(cap)?)
+            }
+            .RRule => {
+                lines.push(.RRule(parse_rule_content_line(cap)?))
+                has_gen = true
+            }
+            .ExRule => {
+                lines.push(.ExRule(parse_rule_content_line(cap)?))
+            }
+            .RDate => {
+                lines.push(.RDate(parse_date_list_line(cap)?))
+                has_gen = true
+            }
+            .ExDate => {
+                lines.push(.ExDate(parse_date_list_line(cap)?))
+            }
+        }
+    }
+
+    if !has_gen {
+        fail ParseError.MissingDateGenerationRules
+    }
+    ParsedGrammar { start, lines }
+}

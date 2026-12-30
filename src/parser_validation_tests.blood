@@ -1,0 +1,201 @@
+/// Parser, serializer round-trip, and RFC 5545 §3.3.10 semantic validation tests.
+namespace rrule
+
+test "parse: bare RRULE and RRULE: prefix, case insensitivity" {
+    let r1: RRule = RRule.parse("FREQ=DAILY;COUNT=40;INTERVAL=3")?
+    let r2: RRule = RRule.parse("rrule:freq=daily;interval=3;count=40")?
+    assert r1.freq == .Daily
+    assert r1.count == .Some(40u32)
+    assert r1.interval == 3u16
+    assert r1 == r2
+}
+
+test "parse: RFC 5545 folded lines and CRLF endings" {
+    let input: str = "DTSTART;TZID=\"America/New_York\":19970902T090000\r\nRRULE:FREQ=WEEKLY;\r\n INTERVAL=2;\r\n\tCOUNT=4;BYDAY=TU,TH\r\n"
+    let set: RRuleSet = RRuleSet.parse(input)?
+    assert set.rrules.len() == 1u64
+    let dates: Vec<DateTime> = set.all(10u64).dates
+    assert dates.len() == 4u64
+    assert dates[0u64].to_rfc3339_offset() == "1997-09-02T09:00:00-04:00"
+    assert dates[1u64].to_rfc3339_offset() == "1997-09-04T09:00:00-04:00"
+    assert dates[2u64].to_rfc3339_offset() == "1997-09-16T09:00:00-04:00"
+    assert dates[3u64].to_rfc3339_offset() == "1997-09-18T09:00:00-04:00"
+}
+
+test "parse: DATE-only DTSTART with VALUE=DATE and RDATE/EXDATE" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART;VALUE=DATE;TZID=UTC:19970101\nRRULE:FREQ=DAILY;COUNT=4\nRDATE;VALUE=DATE;TZID=UTC:19970110,19970112\nEXDATE;VALUE=DATE;TZID=UTC:19970102"
+    )?
+    let dates: Vec<DateTime> = set.all(20u64).dates
+    assert dates.len() == 5u64
+    assert dates[0u64].day == 1u8
+    assert dates[1u64].day == 3u8
+    assert dates[2u64].day == 4u8
+    assert dates[3u64].day == 10u8
+    assert dates[4u64].day == 12u8
+}
+
+test "serialize: RRule round-trip preserves negative BYMONTHDAY and ordinal 1MO vs MO" {
+    let cases: Vec<str> = [
+        "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=24,25,26",
+        "FREQ=MONTHLY;COUNT=10;BYMONTHDAY=-1,1",
+        "FREQ=MONTHLY;COUNT=6;BYDAY=1MO,-1FR",
+        "FREQ=WEEKLY;INTERVAL=2;WKST=SU;BYDAY=MO,WE,FR",
+        "FREQ=MONTHLY;BYSETPOS=-1;BYDAY=MO,TU,WE,TH,FR",
+        "FREQ=YEARLY;BYWEEKNO=-1,1,20;BYDAY=MO",
+        "FREQ=YEARLY;BYYEARDAY=-1,1,100",
+        "FREQ=DAILY;BYHOUR=8,12,18;BYMINUTE=0,30;BYSECOND=0",
+    ]
+    for i in 0u64..cases.len() {
+        let r1: RRule = RRule.parse(cases[i])?
+        let s1: str = r1.to_string()
+        let r2: RRule = RRule.parse(s1)?
+        assert r1 == r2
+        assert r2.to_string() == s1
+    }
+    // Verify 1MO != MO on round-trip
+    let r_1mo: RRule = RRule.parse("FREQ=MONTHLY;BYDAY=1MO")?
+    assert r_1mo.to_string() == "FREQ=MONTHLY;BYDAY=1MO"
+    let r_mo: RRule = RRule.parse("FREQ=MONTHLY;BYDAY=MO")?
+    assert r_mo.to_string() == "FREQ=MONTHLY;BYDAY=MO"
+}
+
+test "serialize: RRuleSet multi-line round-trip preserves occurrences and structure" {
+    let src: str = "DTSTART:20120201T093000Z\nRRULE:FREQ=DAILY;COUNT=5\nRDATE;VALUE=DATE-TIME:20120210T093000Z,20120212T093000Z\nEXRULE:FREQ=WEEKLY;COUNT=2;BYDAY=TH\nEXDATE;VALUE=DATE-TIME:20120203T093000Z"
+    let set1: RRuleSet = RRuleSet.parse(src)?
+    let out: str = set1.to_string()
+    assert out == src
+    let set2: RRuleSet = RRuleSet.parse(out)?
+    assert set1.all(100u64) == set2.all(100u64)
+}
+
+test "serialize: RRuleSet preserves IANA TZID on DTSTART, RDATE, EXDATE" {
+    let src: str = "DTSTART;TZID=Europe/Paris:20201214T093000\nRRULE:FREQ=WEEKLY;UNTIL=20210308T083000Z;INTERVAL=2;BYDAY=MO\nEXDATE;TZID=Europe/Paris:20201228T093000,20210125T093000"
+    let set1: RRuleSet = RRuleSet.parse(src)?
+    let out: str = set1.to_string()
+    assert out == src
+    let set2: RRuleSet = RRuleSet.parse(out)?
+    assert set1.all(100u64).dates == set2.all(100u64).dates
+}
+
+test "serialize: fixed-offset TZID containing colon is RFC 5545 quoted on round-trip" {
+    let dt: DateTime = DateTime.from_ymd_hms(Tz.fixed(-10800i32), 2024i32, 1u8, 1u8, 9u8, 0u8, 0u8)?
+    let set1: RRuleSet = RRule.new(.Daily).with_count(3u32).build(dt)?
+    let out: str = set1.to_string()
+    assert out == "DTSTART;TZID=\"-03:00\":20240101T090000\nRRULE:FREQ=DAILY;COUNT=3"
+    let set2: RRuleSet = RRuleSet.parse(out)?
+    assert set1.all(10u64) == set2.all(10u64)
+}
+
+test "validation: rejects COUNT and UNTIL together (RFC 5545 mutual exclusion)" {
+    let r: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=5;UNTIL=20240110T090000Z"
+    )
+    assert r is .Err(.Validation(.CountAndUntilBothSet))
+}
+
+test "validation: rejects INTERVAL=0" {
+    let r: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;INTERVAL=0"
+    )
+    assert r is .Err(.Validation(.InvalidInterval(0u16)))
+}
+
+test "validation: rejects BYSETPOS without another BYxxx rule" {
+    let r: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=MONTHLY;BYSETPOS=-1"
+    )
+    assert r is .Err(.Validation(.BySetPosWithoutByRule))
+}
+
+test "validation: rejects zero values in BYMONTHDAY, BYYEARDAY, BYWEEKNO, BYSETPOS" {
+    let dt: DateTime = DateTime.utc(2024i32, 1u8, 1u8, 0u8, 0u8, 0u8)?
+    let e1: Result<ValidatedRRule, RRuleError> = try RRule.new(.Monthly).with_by_month_day([0i8]).validate(dt)
+    assert e1 is .Err(.Validation(.InvalidFieldValue { .. }))
+
+    let e2: Result<ValidatedRRule, RRuleError> = try RRule.new(.Yearly).with_by_year_day([0i16]).validate(dt)
+    assert e2 is .Err(.Validation(.InvalidFieldValue { .. }))
+
+    let e3: Result<ValidatedRRule, RRuleError> = try RRule.new(.Yearly).with_by_week_no([0i8]).validate(dt)
+    assert e3 is .Err(.Validation(.InvalidFieldValue { .. }))
+
+    let e4: Result<ValidatedRRule, RRuleError> = try RRule.new(.Monthly).with_by_weekday([.Every(.Mon)]).with_by_set_pos([0i32]).validate(dt)
+    assert e4 is .Err(.Validation(.InvalidFieldValue { .. }))
+}
+
+test "validation: rejects forbidden BYxxx + FREQ combinations" {
+    let dt: DateTime = DateTime.utc(2024i32, 1u8, 1u8, 0u8, 0u8, 0u8)?
+
+    // BYMONTHDAY with WEEKLY
+    let e1: Result<ValidatedRRule, RRuleError> = try RRule.new(.Weekly).with_by_month_day([1i8]).validate(dt)
+    assert e1 is .Err(.Validation(.InvalidByRuleAndFrequency { .. }))
+
+    // BYYEARDAY with DAILY, WEEKLY, MONTHLY
+    let e2: Result<ValidatedRRule, RRuleError> = try RRule.new(.Daily).with_by_year_day([10i16]).validate(dt)
+    assert e2 is .Err(.Validation(.InvalidByRuleAndFrequency { .. }))
+    let e3: Result<ValidatedRRule, RRuleError> = try RRule.new(.Weekly).with_by_year_day([10i16]).validate(dt)
+    assert e3 is .Err(.Validation(.InvalidByRuleAndFrequency { .. }))
+    let e4: Result<ValidatedRRule, RRuleError> = try RRule.new(.Monthly).with_by_year_day([10i16]).validate(dt)
+    assert e4 is .Err(.Validation(.InvalidByRuleAndFrequency { .. }))
+
+    // BYWEEKNO with non-YEARLY
+    let e5: Result<ValidatedRRule, RRuleError> = try RRule.new(.Monthly).with_by_week_no([1i8]).validate(dt)
+    assert e5 is .Err(.Validation(.InvalidByRuleAndFrequency { .. }))
+
+    // Ordinal BYDAY with WEEKLY / DAILY / YEARLY+BYWEEKNO
+    let e6: Result<ValidatedRRule, RRuleError> = try RRule.new(.Weekly).with_by_weekday([.Nth(1i16, .Mon)]).validate(dt)
+    assert e6 is .Err(.Validation(.InvalidByDayNthWithFrequency { .. }))
+    let e7: Result<ValidatedRRule, RRuleError> = try RRule.new(.Yearly).with_by_week_no([10i8]).with_by_weekday([.Nth(1i16, .Mon)]).validate(dt)
+    assert e7 is .Err(.Validation(.InvalidByDayNthWithByWeekNo { .. }))
+}
+
+test "validation: rejects UNTIL before DTSTART and timezone mismatches" {
+    let e1: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART:20240110T090000Z\nRRULE:FREQ=DAILY;UNTIL=20240105T090000Z"
+    )
+    assert e1 is .Err(.Validation(.UntilBeforeStart { .. }))
+
+    // Zoned DTSTART + floating UNTIL -> rejected
+    let e2: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART;TZID=America/New_York:20240101T090000\nRRULE:FREQ=DAILY;UNTIL=20240110T090000"
+    )
+    assert e2 is .Err(.Validation(.DtStartUntilMismatchTimezone { .. }))
+
+    // UTC DTSTART + floating UNTIL -> rejected
+    let e3: Result<RRuleSet, RRuleError> = try RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;UNTIL=20240110T090000"
+    )
+    assert e3 is .Err(.Validation(.DtStartUntilMismatchTimezone { .. }))
+
+    // Floating DTSTART + floating UNTIL -> accepted
+    let ok1: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240101T090000\nRRULE:FREQ=DAILY;UNTIL=20240103T090000"
+    )?
+    assert ok1.all(10u64).dates.len() == 3u64
+}
+
+test "parse errors: malformed inputs return typed ParseError" {
+    assert (try RRule.parse("INTERVAL=2")) is .Err(.Parse(.MissingProperty(_)))
+    assert (try RRule.parse("FREQ=BIWEEKLY")) is .Err(.Parse(.InvalidFrequency(_)))
+    assert (try RRule.parse("FREQ=DAILY;FREQ=WEEKLY")) is .Err(.Parse(.DuplicateProperty(_)))
+    assert (try RRule.parse("FREQ=DAILY;BOGUS=1")) is .Err(.Parse(.UnrecognizedParameter(_)))
+    assert (try RRule.parse("FREQ=DAILY;NOEQUALS")) is .Err(.Parse(.InvalidParameterFormat(_)))
+    assert (try RRule.parse("RRULE;TZID=UTC:FREQ=DAILY")) is .Err(.Parse(.PropertyParametersNotSupported(_)))
+    assert (try RRule.parse("FREQ=DAILY;BYHOUR=24")) is .Err(.Parse(.InvalidByHour(_)))
+    assert (try RRule.parse("FREQ=DAILY;BYMINUTE=60")) is .Err(.Parse(.InvalidByMinute(_)))
+    assert (try RRule.parse("FREQ=DAILY;BYSECOND=60")) is .Err(.Parse(.InvalidBySecond(_)))
+    assert (try RRule.parse("FREQ=DAILY;BYMONTH=13")) is .Err(.Parse(.InvalidByMonth(_)))
+    assert (try RRule.parse("FREQ=DAILY;BYDAY=MONDAY")) is .Err(.Parse(.InvalidWeekday(_)))
+    assert (try RRule.parse("FREQ=DAILY;WKST=XX")) is .Err(.Parse(.InvalidWeekdayStart(_)))
+    assert (try RRuleSet.parse("RRULE:FREQ=DAILY;COUNT=2")) is .Err(.Parse(.MissingStartDate))
+    assert (try RRuleSet.parse("DTSTART:20240101T090000Z")) is .Err(.Parse(.MissingDateGenerationRules))
+    assert (try RRuleSet.parse("DTSTART;TZID=Mars/Olympus:20240101T090000\nRRULE:FREQ=DAILY")) is .Err(.Parse(.InvalidTimezone(_)))
+    assert (try RRuleSet.parse("DTSTART;VALUE=DATE:20240101T090000Z\nRRULE:FREQ=DAILY")) is .Err(.Parse(.ParameterValueMismatch { .. }))
+    assert (try RRuleSet.parse("UNKNOWN:20240101T090000Z")) is .Err(.Parse(.UnrecognizedPropertyName(_)))
+    // Strict DTSTART inside spring-forward gap rejected
+    assert (try RRuleSet.parse("DTSTART;TZID=America/Vancouver:20210314T023000\nRRULE:FREQ=DAILY;COUNT=2"))
+        is .Err(.Parse(.InvalidDateTimeInTimezone { .. }))
+    // Strict DTSTART inside fall-back ambiguous fold rejected
+    assert (try RRuleSet.parse("DTSTART;TZID=America/New_York:20211107T013000\nRRULE:FREQ=DAILY;COUNT=2"))
+        is .Err(.Parse(.AmbiguousDateTimeInTimezone { .. }))
+}

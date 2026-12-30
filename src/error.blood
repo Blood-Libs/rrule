@@ -1,0 +1,149 @@
+/// Typed errors for RFC 5545 parsing, validation, and recurrence iteration.
+namespace rrule
+
+/// Parsing failures when decoding iCalendar content lines, datetimes, timezones, or rule parts.
+@derive(Eq, Show)
+pub enum ParseError {
+    /// Unrecognized or malformed timezone identifier, POSIX rule, or TZif binary payload.
+    InvalidTimezone(str)
+    /// Invalid datetime value for a specific iCalendar property.
+    InvalidDateTime {
+        value: str
+        property: str
+    }
+    /// Datetime string does not conform to `YYYYMMDD[THHMMSS[Z]]` or RFC 3339.
+    InvalidDateTimeFormat(str)
+    /// Local wall-clock datetime falls inside a DST spring-forward gap.
+    InvalidDateTimeInTimezone {
+        value: str
+        property: str
+        tz: str
+    }
+    /// Local wall-clock datetime falls inside a DST fall-back fold (ambiguous instant).
+    AmbiguousDateTimeInTimezone {
+        value: str
+        property: str
+        tz: str
+        earlier: str
+        later: str
+    }
+    /// Unknown `FREQ` value.
+    InvalidFrequency(str)
+    /// Malformed `BYDAY` weekday specification.
+    InvalidWeekday(str)
+    /// Malformed `WKST` weekday specification.
+    InvalidWeekdayStart(str)
+    /// Malformed `INTERVAL` integer.
+    InvalidInterval(str)
+    /// Malformed `COUNT` integer.
+    InvalidCount(str)
+    /// Malformed `BYHOUR` list or element out of range.
+    InvalidByHour(str)
+    /// Malformed `BYMINUTE` list or element out of range.
+    InvalidByMinute(str)
+    /// Malformed `BYSECOND` list or element out of range.
+    InvalidBySecond(str)
+    /// Malformed `BYMONTH` list or element out of range.
+    InvalidByMonth(str)
+    /// Malformed `BYMONTHDAY` list or element out of range.
+    InvalidByMonthDay(str)
+    /// Malformed `BYYEARDAY` list or element out of range.
+    InvalidByYearDay(str)
+    /// Malformed `BYWEEKNO` list or element out of range.
+    InvalidByWeekNo(str)
+    /// Malformed `BYSETPOS` list.
+    InvalidBySetPos(str)
+    /// Malformed `BYEASTER` integer.
+    InvalidByEaster(str)
+    /// Required rule part (such as `FREQ`) is missing.
+    MissingProperty(str)
+    /// Parameter or rule part does not match `KEY=VALUE`.
+    InvalidParameterFormat(str)
+    /// Parameter or rule part key is not recognized.
+    UnrecognizedParameter(str)
+    /// Duplicate property or rule part key encountered.
+    DuplicateProperty(str)
+    /// `RRuleSet` input did not contain a `DTSTART` property.
+    MissingStartDate
+    /// `RRuleSet` input contained neither an `RRULE` nor an `RDATE`.
+    MissingDateGenerationRules
+    /// Property parameters (like `;TZID=...`) are not allowed on `RRULE` / `EXRULE`.
+    PropertyParametersNotSupported(str)
+    /// Content line property name is not one of `DTSTART`, `RRULE`, `EXRULE`, `RDATE`, `EXDATE`.
+    UnrecognizedPropertyName(str)
+    /// `VALUE` parameter disagreed with the datetime literal format (`DATE` vs `DATE-TIME`).
+    ParameterValueMismatch {
+        parameter: str
+        expected: str
+        found: str
+    }
+}
+
+/// Semantic RFC 5545 validation failures checked against `DTSTART`.
+@derive(Eq, Show)
+pub enum ValidationError {
+    /// RFC 5545 §3.3.10 forbids specifying both `COUNT` and `UNTIL` in the same rule.
+    CountAndUntilBothSet
+    /// `INTERVAL` must be a positive integer (`>= 1`).
+    InvalidInterval(u16)
+    /// `BYSETPOS` MUST only be used together with another `BYxxx` rule part.
+    BySetPosWithoutByRule
+    /// Field contains a forbidden value (for example `0` in `BYMONTHDAY`, `BYYEARDAY`, `BYWEEKNO`, `BYSETPOS`).
+    InvalidFieldValue {
+        field: str
+        value: str
+    }
+    /// Field value lies outside the RFC 5545 allowed range.
+    InvalidFieldValueRange {
+        field: str
+        value: str
+        start_idx: str
+        end_idx: str
+    }
+    /// Field value lies outside the allowed range for the selected `FREQ`.
+    InvalidFieldValueRangeWithFreq {
+        field: str
+        value: str
+        freq: Frequency
+        start_idx: str
+        end_idx: str
+    }
+    /// A `BYxxx` rule part is forbidden for the selected `FREQ`.
+    InvalidByRuleAndFrequency {
+        by_rule: str
+        freq: Frequency
+    }
+    /// Ordinal `BYDAY` (such as `2MO` or `-1FR`) is only allowed with `YEARLY` or `MONTHLY`.
+    InvalidByDayNthWithFrequency {
+        value: str
+        freq: Frequency
+    }
+    /// Ordinal `BYDAY` MUST NOT be specified with `FREQ=YEARLY` when `BYWEEKNO` is also present.
+    InvalidByDayNthWithByWeekNo {
+        value: str
+    }
+    /// `UNTIL` is earlier than `DTSTART`.
+    UntilBeforeStart {
+        until: str
+        dt_start: str
+    }
+    /// `DTSTART` and `UNTIL` timezones violate RFC 5545 §3.3.10 compatibility rules.
+    DtStartUntilMismatchTimezone {
+        dt_start_tz: str
+        until_tz: str
+    }
+    /// `DTSTART` year is outside supported bounds (`-10000..=10000`).
+    StartYearOutOfRange(i32)
+    /// No valid time-of-day set could be formed from `BYHOUR`, `BYMINUTE`, and `BYSECOND`.
+    UnableToGenerateTimeset
+    /// `BYEASTER` cannot be combined with `FREQ` outside `YEARLY`/`MONTHLY`/`DAILY`.
+    InvalidByRuleWithByEaster
+}
+
+/// Unified top-level error type for the `rrule` package.
+@derive(Eq, Show)
+pub enum RRuleError {
+    Parse(ParseError)
+    Validation(ValidationError)
+    Iter(str)
+}

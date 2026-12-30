@@ -1,0 +1,207 @@
+/// Property-based tests powered by `pkg/verify` (`verify.property`).
+namespace rrule
+
+priv fn draw_freq(mut t: std.Tape) -> Frequency {
+    match t.pick(5u64) {
+        0u64 => .Yearly,
+        1u64 => .Monthly,
+        2u64 => .Weekly,
+        3u64 => .Daily,
+        _ => .Hourly,
+    }
+}
+
+priv fn draw_tz(mut t: std.Tape) -> Tz {
+    match t.pick(5u64) {
+        0u64 => Tz.utc(),
+        1u64 => Tz.floating(),
+        2u64 => Tz.fixed(-10800i32),
+        3u64 => Tz.from_iana("America/New_York") ?? Tz.utc(),
+        _ => Tz.from_iana("Europe/Paris") ?? Tz.utc(),
+    }
+}
+
+priv fn draw_safe_dt(mut t: std.Tape, tz: Tz) -> DateTime {
+    let year: i32 = 1995i32 + t.pick(35u64).to_i32()
+    let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+    let max_d: u64 = days_in_month(year, month).to_u64()
+    let day: u8 = (1u64 + t.pick(max_d)).to_u8()
+    // Avoid 00:00..03:59 when constructing strict DTSTART in DST zones
+    let hour: u8 = (5u64 + t.pick(17u64)).to_u8()
+    let minute: u8 = t.pick(60u64).to_u8()
+    let second: u8 = t.pick(60u64).to_u8()
+    DateTime.from_ymd_hms_lenient(tz, year, month, day, hour, minute, second) ?? DateTime {
+        year: 2020i32,
+        month: 6u8,
+        day: 15u8,
+        hour: 12u8,
+        minute: 0u8,
+        second: 0u8,
+        offset_secs: 0i32,
+        tz: Tz.utc(),
+    }
+}
+
+test "property: civil calendar round-trip across wide proleptic Gregorian range" {
+    verify.property(seed: 1001u64, trials: 250u64) { mut t =>
+        let year: i32 = -5000i32 + t.pick(10001u64).to_i32()
+        let month: u8 = (1u64 + t.pick(12u64)).to_u8()
+        let dim: u8 = days_in_month(year, month)
+        let day: u8 = (1u64 + t.pick(dim.to_u64())).to_u8()
+        let days: i64 = days_from_ymd(year, month, day)
+        let (y2, m2, d2) = ymd_from_days(days)
+        y2 == year && m2 == month && d2 == day
+    }
+}
+
+test "property: occurrences are strictly monotonically increasing and >= dt_start" {
+    verify.property(seed: 2002u64, trials: 120u64) { mut t =>
+        let tz: Tz = draw_tz(mut t)
+        let dt_start: DateTime = draw_safe_dt(mut t, tz)
+        let freq: Frequency = draw_freq(mut t)
+        let interval: u16 = (1u64 + t.pick(4u64)).to_u16()
+        let count: u32 = (1u64 + t.pick(25u64)).to_u32()
+        let wkst: Weekday = Weekday.from_num_days_from_monday(t.pick(7u64).to_u8())
+
+        let rule: RRule = RRule.new(freq)
+            .with_interval(interval)
+            .with_count(count)
+            .with_week_start(wkst)
+
+        let ok_res: Result<ValidatedRRule, RRuleError> = try rule.validate(dt_start)
+        let .Ok(vr) = ok_res else { return false }
+        let dates: Vec<DateTime> = vr.all(50u64).dates
+        if dates.len() != count.to_u64() { return false }
+        let start_ts: i64 = dt_start.timestamp()
+        for i in 0u64..dates.len() {
+            let cur_ts: i64 = dates[i].timestamp()
+            if cur_ts < start_ts { return false }
+            if i > 0u64 && cur_ts <= dates[i - 1u64].timestamp() {
+                return false
+            }
+        }
+        true
+    }
+}
+
+test "property: between, after, and before agree exactly with all()" {
+    verify.property(seed: 3003u64, trials: 100u64) { mut t =>
+        let tz: Tz = draw_tz(mut t)
+        let dt_start: DateTime = draw_safe_dt(mut t, tz)
+        let freq: Frequency = match t.pick(3u64) {
+            0u64 => .Daily,
+            1u64 => .Weekly,
+            _ => .Monthly,
+        }
+        let interval: u16 = (1u64 + t.pick(3u64)).to_u16()
+        let count: u32 = (3u64 + t.pick(18u64)).to_u32()
+        let set_res: Result<RRuleSet, RRuleError> = try RRule.new(freq)
+            .with_interval(interval)
+            .with_count(count)
+            .build(dt_start)
+        let .Ok(set) = set_res else { return false }
+        let all_dates: Vec<DateTime> = set.all(100u64).dates
+        if all_dates.len() < 3u64 { return false }
+
+        let lo_idx: u64 = t.pick(all_dates.len() - 1u64)
+        let hi_idx: u64 = lo_idx + t.pick(all_dates.len() - lo_idx)
+        let lo_dt: DateTime = all_dates[lo_idx].clone()
+        let hi_dt: DateTime = all_dates[hi_idx].clone()
+        let inc: bool = t.pick(2u64) == 1u64
+
+        let got_between: Vec<DateTime> = set.between(lo_dt, hi_dt, inc)
+        let want_between: Vec<DateTime> = []
+        for i in 0u64..all_dates.len() {
+            let ts: i64 = all_dates[i].timestamp()
+            let in_b: bool = if inc {
+                ts >= lo_dt.timestamp() && ts <= hi_dt.timestamp()
+            } else {
+                ts > lo_dt.timestamp() && ts < hi_dt.timestamp()
+            }
+            if in_b { want_between.push(all_dates[i].clone()) }
+        }
+        if got_between != want_between { return false }
+
+        // Check `after`
+        let got_after: Option<DateTime> = set.after(lo_dt, inc)
+        let want_after: Option<DateTime> = if inc {
+            .Some(all_dates[lo_idx].clone())
+        } else if lo_idx + 1u64 < all_dates.len() {
+            .Some(all_dates[lo_idx + 1u64].clone())
+        } else {
+            .None
+        }
+        if got_after != want_after { return false }
+
+        // Check `before`
+        let got_before: Option<DateTime> = set.before(hi_dt, inc)
+        let want_before: Option<DateTime> = if inc {
+            .Some(all_dates[hi_idx].clone())
+        } else if hi_idx > 0u64 {
+            .Some(all_dates[hi_idx - 1u64].clone())
+        } else {
+            .None
+        }
+        got_before == want_before
+    }
+}
+
+test "property: RRuleSet merge is strictly sorted, deduplicated, and respects EXDATE" {
+    verify.property(seed: 4004u64, trials: 80u64) { mut t =>
+        let dt_start: DateTime = draw_safe_dt(mut t, Tz.utc())
+        let iv1: u16 = (1u64 + t.pick(3u64)).to_u16()
+        let iv2: u16 = (1u64 + t.pick(4u64)).to_u16()
+        let c1: u32 = (2u64 + t.pick(10u64)).to_u32()
+        let c2: u32 = (2u64 + t.pick(10u64)).to_u32()
+
+        let r1_res: Result<ValidatedRRule, RRuleError> = try RRule.new(.Daily).with_interval(iv1).with_count(c1).validate(dt_start)
+        let r2_res: Result<ValidatedRRule, RRuleError> = try RRule.new(.Daily).with_interval(iv2).with_count(c2).validate(dt_start)
+        let .Ok(vr1) = r1_res else { return false }
+        let .Ok(vr2) = r2_res else { return false }
+
+        let d1: Vec<DateTime> = vr1.all(50u64).dates
+        let d2: Vec<DateTime> = vr2.all(50u64).dates
+        let ex_dt: DateTime = d1[t.pick(d1.len())].clone()
+        let extra_rdate: DateTime = DateTime.from_utc_timestamp(Tz.utc(), dt_start.timestamp() + (t.pick(15u64).to_i64() * 86400i64))
+
+        let set: RRuleSet = RRuleSet.new(dt_start)
+            .add_rrule(move vr1)
+            .add_rrule(move vr2)
+            .add_rdate(extra_rdate)
+            .add_exdate(ex_dt)
+
+        let merged: Vec<DateTime> = set.all(100u64).dates
+        // Strictly increasing (implies sorted + deduplicated!) and never equals `ex_dt`
+        for i in 0u64..merged.len() {
+            let ts: i64 = merged[i].timestamp()
+            if ts == ex_dt.timestamp() { return false }
+            if i > 0u64 && ts <= merged[i - 1u64].timestamp() { return false }
+            let from_src: bool = d1.contains(merged[i]) || d2.contains(merged[i]) || merged[i] == extra_rdate
+            if !from_src { return false }
+        }
+        true
+    }
+}
+
+test "property: RRule and RRuleSet string round-trip preserves generated occurrences" {
+    verify.property(seed: 5005u64, trials: 80u64) { mut t =>
+        let tz: Tz = draw_tz(mut t)
+        let dt_start: DateTime = draw_safe_dt(mut t, tz)
+        let freq: Frequency = match t.pick(3u64) {
+            0u64 => .Daily,
+            1u64 => .Weekly,
+            _ => .Monthly,
+        }
+        let interval: u16 = (1u64 + t.pick(4u64)).to_u16()
+        let count: u32 = (1u64 + t.pick(10u64)).to_u32()
+        let wkst: Weekday = Weekday.from_num_days_from_monday(t.pick(7u64).to_u8())
+
+        let rule: RRule = RRule.new(freq).with_interval(interval).with_count(count).with_week_start(wkst)
+        let set_res: Result<RRuleSet, RRuleError> = try rule.build(dt_start)
+        let .Ok(set1) = set_res else { return false }
+        let serialized: str = set1.to_string()
+        let set2_res: Result<RRuleSet, RRuleError> = try RRuleSet.parse(serialized)
+        let .Ok(set2) = set2_res else { return false }
+        set1.all(50u64) == set2.all(50u64)
+    }
+}

@@ -1,0 +1,1316 @@
+/// Pure-Blood timezone layer (`caps: []`, zero `unsafe`, zero I/O, wasm32-compatible).
+///
+/// Supports:
+/// - UTC (`Tz.utc()`)
+/// - Floating/local wall-clock time (`Tz.floating()`, RFC 5545 §3.3.5 FORM #1)
+/// - Fixed UTC offsets (`Tz.fixed(offset_secs)`, `Tz.fixed_named(name, offset_secs)`)
+/// - Full POSIX TZ rules (`Tz.from_posix(name, spec)`)
+/// - RFC 8536 / RFC 9636 TZif v1–v4 binary payloads (`Tz.from_tzif(name, bytes)`)
+/// - Built-in IANA timezone database (`Tz.from_iana(name)`) with historical + modern DST rules
+///   (e.g. US pre-2007 vs 2007+ transitions, EU 1981–1995 vs 1996+, Southern hemisphere DST, etc.)
+namespace rrule
+
+priv const SECS_PER_DAY: i64 = 86_400i64
+priv const GREGORIAN_CYCLE_SECS: i64 = 12_622_780_800i64
+priv const DEFAULT_RULE_TIME_SECS: i64 = 7_200i64
+priv const MAX_TZIF_BYTES: u64 = 1_048_576u64
+priv const TZIF_HEADER_LEN: u64 = 44u64
+priv const TZIF_MAGIC: u32 = 0x545a_6966u32
+
+/// Active UTC offset, DST flag, and designation at a single instant.
+@derive(Eq, Show)
+pub struct ZoneInfo {
+    /// Offset in seconds east of UTC (negative west of UTC).
+    pub offset_secs: i32
+    /// Whether daylight saving time is in effect.
+    pub is_dst: bool
+    /// Zone designation (e.g. `"UTC"`, `"EST"`, `"EDT"`, `"CET"`, `"CEST"`).
+    pub abbrev: str
+}
+
+/// Resolution result for a local wall-clock time in a [[Tz]].
+@derive(Eq, Show)
+pub enum LocalResolve {
+    /// Exactly one UTC instant corresponds to the local wall-clock time.
+    Unique(ZoneInfo)
+    /// Fall-back fold: two UTC instants correspond to the same local wall-clock time.
+    Ambiguous {
+        earlier: ZoneInfo
+        later: ZoneInfo
+    }
+    /// Spring-forward gap: no UTC instant corresponds to the local wall-clock time.
+    Gap {
+        before: ZoneInfo
+        after: ZoneInfo
+        gap_secs: i64
+    }
+}
+
+@derive(Copy, Eq)
+priv enum PosixRuleDate {
+    Julian1(u16)
+    Julian0(u16)
+    MonthWeekDay {
+        month: u8
+        week: u8
+        weekday: u8
+    }
+}
+
+@derive(Copy, Eq)
+priv struct PosixRule {
+    priv date: PosixRuleDate
+    priv time_secs: i64
+}
+
+@derive(Eq)
+priv struct PosixDst {
+    priv info: ZoneInfo
+    priv start: PosixRule
+    priv end: PosixRule
+}
+
+@derive(Eq)
+priv struct PosixTz {
+    priv raw: str
+    priv std_info: ZoneInfo
+    priv dst: Option<PosixDst>
+}
+
+@derive(Eq)
+priv struct TzRegime {
+    priv from_year: i32
+    priv posix: PosixTz
+}
+
+@derive(Eq)
+priv struct TzifData {
+    priv transitions: Vec<i64>
+    priv transition_types: Vec<u8>
+    priv types: Vec<ZoneInfo>
+    priv footer: Option<PosixTz>
+    priv max_abs_offset: i64
+}
+
+@derive(Eq)
+priv enum TzKind {
+    Utc
+    Floating
+    Fixed {
+        offset_secs: i32
+        abbrev: str
+    }
+    Posix(PosixTz)
+    Regimes(Vec<TzRegime>)
+    Tzif(TzifData)
+}
+
+/// A pure, self-contained timezone descriptor used by [[DateTime]], [[RRule]], and [[RRuleSet]].
+pub struct Tz {
+    pub name: str
+    priv kind: TzKind
+}
+
+impl std.Eq for Tz {
+    fn eq(a: Self, b: Self) -> bool {
+        match (a.kind, b.kind) {
+            (.Utc, .Utc) => true,
+            (.Floating, .Floating) => true,
+            (.Fixed { offset_secs: o1, .. }, .Fixed { offset_secs: o2, .. }) => o1 == o2,
+            _ => a.name == b.name && a.kind == b.kind,
+        }
+    }
+}
+
+impl std.Show for Tz {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name)
+    }
+}
+
+/// UTC timezone (`+00:00`).
+pub fn Tz.utc() -> Tz {
+    Tz { name: "UTC", kind: .Utc }
+}
+
+/// Floating (timezone-unaware) wall-clock time per RFC 5545 §3.3.5 FORM #1.
+pub fn Tz.floating() -> Tz {
+    Tz { name: "Floating", kind: .Floating }
+}
+
+/// Alias for [[Tz.floating]] for callers migrating from `rrule-rs` `Tz::LOCAL`.
+pub fn Tz.local() -> Tz {
+    Tz.floating()
+}
+
+/// Fixed UTC offset in seconds east of UTC (e.g. `-18000` for `-05:00`, `19800` for `+05:30`).
+pub fn Tz.fixed(offset_secs: i32) -> Tz {
+    let label: str = format_offset_hhmm(offset_secs)
+    Tz { name: label.clone(), kind: .Fixed { offset_secs, abbrev: label } }
+}
+
+/// Fixed UTC offset with an explicit display name / designation.
+pub fn Tz.fixed_named(name: str, offset_secs: i32) -> Tz {
+    Tz { name: name.clone(), kind: .Fixed { offset_secs, abbrev: name.clone() } }
+}
+
+/// Parses a POSIX TZ specification string (e.g. `"EST5EDT,M3.2.0,M11.1.0"`).
+pub fn Tz.from_posix(name: str, spec: str) -> Tz fails { ParseError } {
+    let posix: PosixTz = parse_posix_tz_str(spec)?
+    Tz { name: name.clone(), kind: .Posix(posix) }
+}
+
+/// Parses an RFC 8536 / RFC 9636 TZif (v1–v4) byte payload purely in memory.
+pub fn Tz.from_tzif(name: str, bytes: [u8]) -> Tz fails { ParseError } {
+    let data: TzifData = parse_tzif_bytes(bytes, name)?
+    Tz { name: name.clone(), kind: .Tzif(data) }
+}
+
+/// Returns `true` if `tz` is UTC.
+pub fn Tz.is_utc(tz: Tz) -> bool {
+    tz.kind is .Utc
+}
+
+/// Returns `true` if `tz` is floating (no timezone attached).
+pub fn Tz.is_floating(tz: Tz) -> bool {
+    tz.kind is .Floating
+}
+
+/// Returns `true` if `tz` is floating (compatibility alias for `rrule-rs`).
+pub fn Tz.is_local(tz: Tz) -> bool {
+    tz.kind is .Floating
+}
+
+/// Returns the timezone name (e.g. `"UTC"`, `"America/New_York"`, `"+03:00"`).
+pub fn Tz.tz_name(tz: Tz) -> str {
+    tz.name.clone()
+}
+
+/// Resolves an IANA timezone name (or `UTC`/`GMT`/`Etc/GMT±N`/fixed offset `±HH:MM`) purely
+/// using the built-in registry with historical + modern DST rules.
+pub fn Tz.from_iana(name: str) -> Tz fails { ParseError } {
+    let trimmed: view str = name.trim_view()
+    if trimmed.len() == 0u64 {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let clean: str = trimmed.to_owned()
+
+    // Exact UTC / GMT aliases
+    if clean == "UTC" || clean == "Etc/UTC" || clean == "Etc/GMT" || clean == "GMT"
+        || clean == "Etc/GMT+0" || clean == "Etc/GMT-0" || clean == "Etc/GMT0"
+        || clean == "Etc/UCT" || clean == "UCT" || clean == "Universal" || clean == "Zulu" || clean == "Z"
+    {
+        return Tz.utc()
+    }
+
+    // Etc/GMT+N / Etc/GMT-N (POSIX sign inversion: Etc/GMT+5 == UTC-05:00)
+    if clean.starts_with("Etc/GMT") && clean.len() >= 9u64 {
+        let clean_b: [u8] = clean
+        let sign_b: u8 = clean_b[7u64]
+        if sign_b == '+' || sign_b == '-' {
+            if parse_unsigned_bytes(clean_b[8u64..clean_b.len()]) is .Some(h) {
+                if (sign_b == '+' && h >= 1u64 && h <= 12u64) || (sign_b == '-' && h >= 1u64 && h <= 14u64) {
+                    let secs: i32 = if sign_b == '+' { -(h.to_i32() * 3600i32) } else { h.to_i32() * 3600i32 }
+                    return Tz { name: clean.clone(), kind: .Fixed { offset_secs: secs, abbrev: clean } }
+                }
+            }
+        }
+    }
+
+    // Numeric fixed offsets like "+03:00", "-05:00", "UTC+03:00", "UTC-05:00"
+    if try_parse_fixed_offset_tzid(clean) is .Some(off) {
+        return Tz { name: clean.clone(), kind: .Fixed { offset_secs: off, abbrev: format_offset_hhmm(off) } }
+    }
+
+    // Built-in IANA database
+    if lookup_builtin_iana(clean) is .Some(tz) {
+        return tz
+    }
+
+    fail ParseError.InvalidTimezone(name.clone())
+}
+
+/// Active [[ZoneInfo]] at `unix_secs` (seconds since `1970-01-01T00:00:00Z`).
+pub fn Tz.offset_at(tz: Tz, unix_secs: i64) -> ZoneInfo {
+    match tz.kind {
+        .Utc => ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
+        .Floating => ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "" },
+        .Fixed { offset_secs, abbrev } => ZoneInfo { offset_secs, is_dst: false, abbrev: abbrev.clone() },
+        .Posix(p) => posix_offset_at(p, unix_secs),
+        .Regimes(rs) => regimes_offset_at(rs, unix_secs),
+        .Tzif(d) => tzif_offset_at(d, unix_secs),
+    }
+}
+
+/// Resolves a local wall-clock timestamp (seconds since `1970-01-01T00:00:00` local wall time).
+pub fn Tz.resolve_local(tz: Tz, local_unix_secs: i64) -> LocalResolve {
+    match tz.kind {
+        .Utc => .Unique(ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" }),
+        .Floating => .Unique(ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "" }),
+        .Fixed { offset_secs, abbrev } => .Unique(ZoneInfo { offset_secs, is_dst: false, abbrev: abbrev.clone() }),
+        .Posix(p) => posix_resolve_local(p, local_unix_secs),
+        .Regimes(rs) => regimes_resolve_local(rs, local_unix_secs),
+        .Tzif(d) => tzif_resolve_local(d, local_unix_secs),
+    }
+}
+
+/// Resolves civil wall-clock `(year, month, day, hour, minute, second)` in `tz`.
+pub fn Tz.resolve_civil(
+    tz: Tz,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> LocalResolve {
+    let days: i64 = std.time.days_from_civil(std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(day),
+    })
+    let tod: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    tz.resolve_local(days * SECS_PER_DAY + tod)
+}
+
+/// Formats an offset in seconds as `+HH:MM` or `-HH:MM`.
+pub fn format_offset_hhmm(offset_secs: i32) -> str {
+    let neg: bool = offset_secs < 0i32
+    let mag: i64 = if neg { -(offset_secs.to_i64()) } else { offset_secs.to_i64() }
+    let hh: u64 = (mag / 3600i64).to_u64()
+    let mm: u64 = ((mag % 3600i64) / 60i64).to_u64()
+    let b = std.text.Builder.new()
+    b.push_byte(if neg { '-' } else { '+' })
+    push_two_digits(mut b, hh)
+    b.push_byte(':')
+    push_two_digits(mut b, mm)
+    b.finish()
+}
+
+priv fn push_two_digits(mut b: std.text.Builder, n: u64) {
+    let hi: u8 = ((n / 10u64) % 10u64).to_u8() + '0'
+    let lo: u8 = (n % 10u64).to_u8() + '0'
+    b.push_byte(hi)
+    b.push_byte(lo)
+}
+
+priv fn try_parse_fixed_offset_tzid(s: str) -> Option<i32> {
+    let work: view str = if s.starts_with("UTC+") || s.starts_with("UTC-") {
+        s[3u64..s.len()]
+    } else if s.starts_with("GMT+") || s.starts_with("GMT-") {
+        s[3u64..s.len()]
+    } else {
+        s[0u64..s.len()]
+    }
+    let bytes: [u8] = work
+    if bytes.len() < 2u64 { return .None }
+    let sign_b: u8 = bytes[0u64]
+    if sign_b != '+' && sign_b != '-' { return .None }
+    let neg: bool = sign_b == '-'
+    // Forms: +HH:MM (len 6), +HHMM (len 5), +HH (len 3), +H (len 2)
+    if bytes.len() == 6u64 && bytes[3u64] == ':' {
+        let hh: u64 = parse_2d(bytes, 1u64)?
+        let mm: u64 = parse_2d(bytes, 4u64)?
+        if hh > 23u64 || mm > 59u64 { return .None }
+        let secs: i32 = (hh * 3600u64 + mm * 60u64).to_i32()
+        return .Some(if neg { -secs } else { secs })
+    }
+    if bytes.len() == 5u64 {
+        let hh: u64 = parse_2d(bytes, 1u64)?
+        let mm: u64 = parse_2d(bytes, 3u64)?
+        if hh > 23u64 || mm > 59u64 { return .None }
+        let secs: i32 = (hh * 3600u64 + mm * 60u64).to_i32()
+        return .Some(if neg { -secs } else { secs })
+    }
+    if bytes.len() == 3u64 {
+        let hh: u64 = parse_2d(bytes, 1u64)?
+        if hh > 23u64 { return .None }
+        let secs: i32 = (hh * 3600u64).to_i32()
+        return .Some(if neg { -secs } else { secs })
+    }
+    if bytes.len() == 2u64 && std.text.is_ascii_digit(bytes[1u64]) {
+        let hh: u64 = (bytes[1u64] - '0').to_u64()
+        let secs: i32 = (hh * 3600u64).to_i32()
+        return .Some(if neg { -secs } else { secs })
+    }
+    .None
+}
+
+priv fn parse_2d(bytes: [u8], at: u64) -> Option<u64> {
+    if at + 2u64 > bytes.len() { return .None }
+    let a: u8 = bytes[at]
+    let b: u8 = bytes[at + 1u64]
+    if !std.text.is_ascii_digit(a) || !std.text.is_ascii_digit(b) { return .None }
+    .Some((a - '0').to_u64() * 10u64 + (b - '0').to_u64())
+}
+
+// ============================================================================
+// POSIX TZ Parser & Evaluator (IEEE Std 1003.1 / RFC 8536 §3.3.1)
+// ============================================================================
+
+@derive(Copy)
+priv struct PosixCursor {
+    priv bytes: [u8]
+    priv pos: u64
+}
+
+priv fn PosixCursor.eof(c: PosixCursor) -> bool {
+    c.pos >= c.bytes.len()
+}
+
+priv fn PosixCursor.peek(c: PosixCursor) -> Option<u8> {
+    if c.pos < c.bytes.len() { .Some(c.bytes[c.pos]) } else { .None }
+}
+
+priv fn parse_posix_tz_str(raw: str) -> PosixTz fails { ParseError } {
+    let bytes: [u8] = raw
+    let c = PosixCursor { bytes, pos: 0u64 }
+    let std_abbrev: str = posix_parse_designation(mut c, raw)?
+    let std_off: i32 = posix_parse_offset(mut c, raw)?
+    let std_info = ZoneInfo { offset_secs: std_off, is_dst: false, abbrev: std_abbrev }
+
+    if c.eof() {
+        return PosixTz { raw: raw.clone(), std_info, dst: .None }
+    }
+
+    let dst_abbrev: str = posix_parse_designation(mut c, raw)?
+    let dst_off: i32 = match c.peek() {
+        .Some(b) if b == ',' => std_off + 3600i32,
+        .Some(_) => posix_parse_offset(mut c, raw)?,
+        .None => fail ParseError.InvalidTimezone(raw.clone()),
+    }
+
+    posix_expect_byte(mut c, ',', raw)?
+    let start: PosixRule = posix_parse_rule(mut c, raw)?
+    posix_expect_byte(mut c, ',', raw)?
+    let end: PosixRule = posix_parse_rule(mut c, raw)?
+    if !c.eof() {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    let dst_info = ZoneInfo { offset_secs: dst_off, is_dst: true, abbrev: dst_abbrev }
+    PosixTz { raw: raw.clone(), std_info, dst: .Some(PosixDst { info: dst_info, start, end }) }
+}
+
+priv fn posix_expect_byte(mut c: PosixCursor, expected: u8, raw: str) fails { ParseError } {
+    if c.peek() is .Some(b) {
+        if b == expected {
+            c.pos += 1u64
+            return
+        }
+    }
+    fail ParseError.InvalidTimezone(raw.clone())
+}
+
+priv fn is_quoted_desig_char(b: u8) -> bool {
+    std.text.is_ascii_alnum(b) || b == '+' || b == '-'
+}
+
+priv fn posix_parse_designation(mut c: PosixCursor, raw: str) -> str fails { ParseError } {
+    let .Some(first) = c.peek() else {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    if first == '<' {
+        c.pos += 1u64
+        let start: u64 = c.pos
+        while c.pos < c.bytes.len() && is_quoted_desig_char(c.bytes[c.pos]) {
+            c.pos += 1u64
+        }
+        let end: u64 = c.pos
+        if end - start < 3u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        posix_expect_byte(mut c, '>', raw)?
+        return std.text.from_utf8_lossy(c.bytes[start..end])
+    }
+    let start: u64 = c.pos
+    while c.pos < c.bytes.len() && std.text.is_ascii_alpha(c.bytes[c.pos]) {
+        c.pos += 1u64
+    }
+    let end: u64 = c.pos
+    if end - start < 3u64 {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    std.text.from_utf8_lossy(c.bytes[start..end])
+}
+
+priv fn posix_parse_uint(mut c: PosixCursor, min_d: u64, max_d: u64, raw: str) -> u64 fails { ParseError } {
+    let start: u64 = c.pos
+    let val: u64 = 0u64
+    while c.pos < c.bytes.len() && std.text.is_ascii_digit(c.bytes[c.pos]) {
+        if c.pos - start >= max_d {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        val = val * 10u64 + (c.bytes[c.pos] - '0').to_u64()
+        c.pos += 1u64
+    }
+    if c.pos - start < min_d {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    val
+}
+
+priv fn posix_parse_hms(mut c: PosixCursor, max_h_digits: u64, max_h: u64, raw: str) -> u64 fails { ParseError } {
+    let hh: u64 = posix_parse_uint(mut c, 1u64, max_h_digits, raw)?
+    if hh > max_h {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    let mm: u64 = 0u64
+    let ss: u64 = 0u64
+    if c.peek() is .Some(b1) {
+        if b1 == ':' {
+            c.pos += 1u64
+            mm = posix_parse_uint(mut c, 2u64, 2u64, raw)?
+            if mm > 59u64 {
+                fail ParseError.InvalidTimezone(raw.clone())
+            }
+            if c.peek() is .Some(b2) {
+                if b2 == ':' {
+                    c.pos += 1u64
+                    ss = posix_parse_uint(mut c, 2u64, 2u64, raw)?
+                    if ss > 59u64 {
+                        fail ParseError.InvalidTimezone(raw.clone())
+                    }
+                }
+            }
+        }
+    }
+    hh * 3600u64 + mm * 60u64 + ss
+}
+
+priv fn posix_parse_offset(mut c: PosixCursor, raw: str) -> i32 fails { ParseError } {
+    let west: bool = true
+    if c.peek() is .Some(b) {
+        if b == '+' {
+            c.pos += 1u64
+        } else if b == '-' {
+            west = false
+            c.pos += 1u64
+        }
+    }
+    let mag: i32 = posix_parse_hms(mut c, 2u64, 24u64, raw)?.to_i32()
+    if west { -mag } else { mag }
+}
+
+priv fn posix_parse_rule(mut c: PosixCursor, raw: str) -> PosixRule fails { ParseError } {
+    let .Some(b) = c.peek() else {
+        fail ParseError.InvalidTimezone(raw.clone())
+    }
+    let date: PosixRuleDate = if b == 'J' {
+        c.pos += 1u64
+        let n: u64 = posix_parse_uint(mut c, 1u64, 3u64, raw)?
+        if n < 1u64 || n > 365u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        .Julian1(n.to_u16())
+    } else if b == 'M' {
+        c.pos += 1u64
+        let month: u64 = posix_parse_uint(mut c, 1u64, 2u64, raw)?
+        if month < 1u64 || month > 12u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        posix_expect_byte(mut c, '.', raw)?
+        let week: u64 = posix_parse_uint(mut c, 1u64, 1u64, raw)?
+        if week < 1u64 || week > 5u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        posix_expect_byte(mut c, '.', raw)?
+        let weekday: u64 = posix_parse_uint(mut c, 1u64, 1u64, raw)?
+        if weekday > 6u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        .MonthWeekDay { month: month.to_u8(), week: week.to_u8(), weekday: weekday.to_u8() }
+    } else {
+        let n: u64 = posix_parse_uint(mut c, 1u64, 3u64, raw)?
+        if n > 365u64 {
+            fail ParseError.InvalidTimezone(raw.clone())
+        }
+        .Julian0(n.to_u16())
+    }
+    let time_secs: i64 = DEFAULT_RULE_TIME_SECS
+    if c.peek() is .Some(sep) {
+        if sep == '/' {
+            c.pos += 1u64
+            let neg: bool = false
+            if c.peek() is .Some(sb) {
+                if sb == '+' {
+                    c.pos += 1u64
+                } else if sb == '-' {
+                    neg = true
+                    c.pos += 1u64
+                }
+            }
+            let mag: i64 = posix_parse_hms(mut c, 3u64, 167u64, raw)?.to_i64()
+            time_secs = if neg { -mag } else { mag }
+        }
+    }
+    PosixRule { date, time_secs }
+}
+
+priv fn rule_day(year: i32, date: PosixRuleDate) -> i64 {
+    match date {
+        .Julian1(n) => {
+            let jan1: i64 = std.time.days_from_civil(std.time.Date {
+                year,
+                month: std.time.Month(1u8),
+                day: std.time.Day(1u8),
+            })
+            let leap_adj: i64 = if n > 59u16 && std.time.is_leap(year) { 1i64 } else { 0i64 }
+            jan1 + (n.to_i64() - 1i64) + leap_adj
+        }
+        .Julian0(n) => {
+            let jan1: i64 = std.time.days_from_civil(std.time.Date {
+                year,
+                month: std.time.Month(1u8),
+                day: std.time.Day(1u8),
+            })
+            jan1 + n.to_i64()
+        }
+        .MonthWeekDay { month, week, weekday } => {
+            let first = std.time.Date {
+                year,
+                month: std.time.Month(month),
+                day: std.time.Day(1u8),
+            }
+            let first_day: i64 = std.time.days_from_civil(first)
+            let first_wd: i64 = Weekday.from_std(std.time.weekday(first)).num_days_from_sunday().to_i64()
+            let delta: i64 = (weekday.to_i64() - first_wd + 7i64) % 7i64
+            let dom: i64 = 1i64 + delta + (week.to_i64() - 1i64) * 7i64
+            let dim: i64 = std.time.days_in_month(year, std.time.Month(month)).to_i64()
+            let clamped: i64 = if dom > dim { dom - 7i64 } else { dom }
+            first_day + (clamped - 1i64)
+        }
+    }
+}
+
+priv fn rule_utc_secs(year: i32, rule: PosixRule, active_offset_secs: i32) -> i64 {
+    rule_day(year, rule.date) * SECS_PER_DAY + rule.time_secs - active_offset_secs.to_i64()
+}
+
+@derive(Copy)
+priv struct PosixEvent {
+    priv t: i64
+    priv into_dst: bool
+}
+
+priv fn insert_posix_event(mut evs: [PosixEvent; 16], mut len: u64, t: i64, into_dst: bool) {
+    let i: u64 = 0u64
+    while i < len {
+        if evs[i].t == t {
+            if into_dst {
+                evs[i] = PosixEvent { t, into_dst: true }
+            }
+            return
+        }
+        if evs[i].t > t {
+            break
+        }
+        i += 1u64
+    }
+    if len >= 16u64 { return }
+    let j: u64 = len
+    while j > i {
+        evs[j] = evs[j - 1u64]
+        j -= 1u64
+    }
+    evs[i] = PosixEvent { t, into_dst }
+    len += 1u64
+}
+
+priv fn posix_events_for_years(d: PosixDst, std_off: i32, y_start: i32, y_end: i32) -> ([PosixEvent; 16], u64) {
+    let evs: [PosixEvent; 16] = [PosixEvent { t: 0i64, into_dst: false }; 16]
+    let len: u64 = 0u64
+    if y_start > y_end { return (evs, 0u64) }
+    for y in y_start..=y_end {
+        let s: i64 = rule_utc_secs(y, d.start, std_off)
+        let e: i64 = rule_utc_secs(y, d.end, d.info.offset_secs)
+        let s_next: i64 = rule_utc_secs(y + 1i32, d.start, std_off)
+        let e_next: i64 = rule_utc_secs(y + 1i32, d.end, d.info.offset_secs)
+        if s == e {
+            insert_posix_event(mut evs, mut len, s, false)
+            continue
+        }
+        let skip_end: bool = s < e && e >= s_next
+        let skip_start: bool = e < s && s >= e_next
+        if !skip_start {
+            insert_posix_event(mut evs, mut len, s, true)
+        }
+        if !skip_end {
+            insert_posix_event(mut evs, mut len, e, false)
+        }
+    }
+    (evs, len)
+}
+
+priv fn posix_is_dst_at(p: PosixTz, unix_secs: i64) -> bool {
+    let .Some(d) = p.dst else { return false }
+    let u: i64 = std.i64.rem_floor(unix_secs, GREGORIAN_CYCLE_SECS)
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(u, SECS_PER_DAY)).year
+    let (evs, ev_len) = posix_events_for_years(d, p.std_info.offset_secs, year - 2i32, year + 1i32)
+    let i: u64 = ev_len
+    while i > 0u64 {
+        i -= 1u64
+        if evs[i].t <= u {
+            return evs[i].into_dst
+        }
+    }
+    false
+}
+
+priv fn posix_offset_at(p: PosixTz, unix_secs: i64) -> ZoneInfo {
+    if posix_is_dst_at(p, unix_secs) {
+        match p.dst {
+            .Some(d) => d.info.clone(),
+            .None => p.std_info.clone(),
+        }
+    } else {
+        p.std_info.clone()
+    }
+}
+
+priv fn posix_resolve_local(p: PosixTz, local_unix_secs: i64) -> LocalResolve {
+    let .Some(d) = p.dst else {
+        return .Unique(p.std_info.clone())
+    }
+    let rem: i64 = std.i64.rem_floor(local_unix_secs, GREGORIAN_CYCLE_SECS)
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(rem, SECS_PER_DAY)).year
+    let (evs, ev_len) = posix_events_for_years(d, p.std_info.offset_secs, year - 2i32, year + 2i32)
+
+    let first_match: Option<ZoneInfo> = .None
+    let last_match: Option<ZoneInfo> = .None
+    let gap_res: Option<LocalResolve> = .None
+
+    let std_off: i32 = p.std_info.offset_secs
+    let dst_off: i32 = d.info.offset_secs
+
+    for i in 1u64..=ev_len {
+        let is_dst: bool = evs[i - 1u64].into_dst
+        let a: i64 = evs[i - 1u64].t
+        let b_inf: bool = i == ev_len
+        let b: i64 = if b_inf { 0i64 } else { evs[i].t }
+        let off: i32 = if is_dst { dst_off } else { std_off }
+        let info: ZoneInfo = if is_dst { d.info.clone() } else { p.std_info.clone() }
+
+        // Check spring-forward gap right at transition `a`
+        if i >= 2u64 {
+            let prev_is_dst: bool = evs[i - 2u64].into_dst
+            let prev_off: i32 = if prev_is_dst { dst_off } else { std_off }
+            if off > prev_off {
+                let lo_gap: i64 = a + prev_off.to_i64()
+                let hi_gap: i64 = a + off.to_i64()
+                if rem >= lo_gap && rem < hi_gap {
+                    let prev_info: ZoneInfo = if prev_is_dst { d.info.clone() } else { p.std_info.clone() }
+                    gap_res = .Some(.Gap {
+                        before: prev_info,
+                        after: info.clone(),
+                        gap_secs: off.to_i64() - prev_off.to_i64(),
+                    })
+                }
+            }
+        }
+
+        // Check if `rem` lies in [a + off, b + off)
+        let in_start: bool = rem >= a + off.to_i64()
+        let in_end: bool = b_inf || rem < b + off.to_i64()
+        if in_start && in_end {
+            if first_match is .None {
+                first_match = .Some(info)
+            } else {
+                last_match = .Some(info)
+            }
+        }
+    }
+
+    if first_match is .Some(earlier) {
+        if last_match is .Some(later) {
+            return .Ambiguous { earlier, later }
+        }
+        return .Unique(earlier)
+    }
+    if gap_res is .Some(g) {
+        return g
+    }
+    .Unique(posix_offset_at(p, local_unix_secs))
+}
+
+// ============================================================================
+// Historical Regime Evaluator (for built-in IANA timezones)
+// ============================================================================
+
+priv fn pick_regime_idx(regimes: Vec<TzRegime>, year: i32) -> u64 {
+    let best: u64 = 0u64
+    for i in 0u64..regimes.len() {
+        if regimes[i].from_year <= year {
+            best = i
+        }
+    }
+    best
+}
+
+priv fn regimes_offset_at(regimes: Vec<TzRegime>, unix_secs: i64) -> ZoneInfo {
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(unix_secs, SECS_PER_DAY)).year
+    let idx: u64 = pick_regime_idx(regimes, year)
+    posix_offset_at(regimes[idx].posix, unix_secs)
+}
+
+priv fn regimes_resolve_local(regimes: Vec<TzRegime>, local_unix_secs: i64) -> LocalResolve {
+    let year: i32 = std.time.civil_from_days(std.i64.div_floor(local_unix_secs, SECS_PER_DAY)).year
+    let idx: u64 = pick_regime_idx(regimes, year)
+    posix_resolve_local(regimes[idx].posix, local_unix_secs)
+}
+
+// ============================================================================
+// Pure RFC 8536 / RFC 9636 TZif (v1–v4) Binary Parser & Evaluator
+// ============================================================================
+
+@derive(Copy)
+priv struct TzifHeader {
+    priv version: u8
+    priv isutcnt: u64
+    priv isstdcnt: u64
+    priv leapcnt: u64
+    priv timecnt: u64
+    priv typecnt: u64
+    priv charcnt: u64
+}
+
+@derive(Copy)
+priv struct TzifLayout {
+    priv trans_off: u64
+    priv idx_off: u64
+    priv ttinfo_off: u64
+    priv chars_off: u64
+    priv isstd_off: u64
+    priv isut_off: u64
+    priv end_off: u64
+}
+
+priv fn parse_tzif_bytes(bytes: [u8], name: str) -> TzifData fails { ParseError } {
+    if bytes.len() > MAX_TZIF_BYTES {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let h1: TzifHeader = tzif_parse_header(bytes, 0u64, name)?
+    let b1: TzifLayout = tzif_layout(0u64, h1, 4u64, bytes.len(), name)?
+    if h1.version == 1u8 {
+        if b1.end_off != bytes.len() {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        return tzif_parse_block(bytes, h1, b1, 4u64, .None, name)?
+    }
+    let v2_off: u64 = b1.end_off
+    let h2: TzifHeader = tzif_parse_header(bytes, v2_off, name)?
+    if h2.version != h1.version {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let b2: TzifLayout = tzif_layout(v2_off, h2, 8u64, bytes.len(), name)?
+    let footer: Option<PosixTz> = tzif_parse_footer(bytes, b2.end_off, name)?
+    tzif_parse_block(bytes, h2, b2, 8u64, move footer, name)?
+}
+
+priv fn tzif_parse_header(bytes: [u8], off: u64, name: str) -> TzifHeader fails { ParseError } {
+    if off + TZIF_HEADER_LEN > bytes.len() {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    if std.bytes.load_u32_be(bytes, off) != TZIF_MAGIC {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let version: u8 = match bytes[off + 4u64] {
+        0u8 => 1u8,
+        '2' => 2u8,
+        '3' => 3u8,
+        '4' => 4u8,
+        _ => fail ParseError.InvalidTimezone(name.clone()),
+    }
+    let isutcnt: u64 = std.bytes.load_u32_be(bytes, off + 20u64).to_u64()
+    let isstdcnt: u64 = std.bytes.load_u32_be(bytes, off + 24u64).to_u64()
+    let leapcnt: u64 = std.bytes.load_u32_be(bytes, off + 28u64).to_u64()
+    let timecnt: u64 = std.bytes.load_u32_be(bytes, off + 32u64).to_u64()
+    let typecnt: u64 = std.bytes.load_u32_be(bytes, off + 36u64).to_u64()
+    let charcnt: u64 = std.bytes.load_u32_be(bytes, off + 40u64).to_u64()
+    if typecnt == 0u64 || typecnt > 256u64 || charcnt == 0u64 {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    if (isutcnt != 0u64 && isutcnt != typecnt) || (isstdcnt != 0u64 && isstdcnt != typecnt) {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    TzifHeader { version, isutcnt, isstdcnt, leapcnt, timecnt, typecnt, charcnt }
+}
+
+priv fn tzif_layout(off: u64, h: TzifHeader, tsize: u64, total: u64, name: str) -> TzifLayout fails { ParseError } {
+    let trans_off: u64 = off + TZIF_HEADER_LEN
+    let idx_off: u64 = trans_off + h.timecnt * tsize
+    let ttinfo_off: u64 = idx_off + h.timecnt
+    let chars_off: u64 = ttinfo_off + h.typecnt * 6u64
+    let leap_off: u64 = chars_off + h.charcnt
+    let isstd_off: u64 = leap_off + h.leapcnt * (tsize + 4u64)
+    let isut_off: u64 = isstd_off + h.isstdcnt
+    let end_off: u64 = isut_off + h.isutcnt
+    if end_off > total {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    TzifLayout { trans_off, idx_off, ttinfo_off, chars_off, isstd_off, isut_off, end_off }
+}
+
+priv fn tzif_parse_footer(bytes: [u8], off: u64, name: str) -> Option<PosixTz> fails { ParseError } {
+    if bytes.len() - off < 2u64 {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    if bytes[off] != '\n' || bytes[bytes.len() - 1u64] != '\n' {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let start: u64 = off + 1u64
+    let end: u64 = bytes.len() - 1u64
+    if start == end {
+        return .None
+    }
+    let raw: str = try {
+        std.text.from_utf8_slice(bytes[start..end])?
+    } catch {
+        std.Malformed { .. } => fail ParseError.InvalidTimezone(name.clone()),
+    }
+    .Some(parse_posix_tz_str(raw)?)
+}
+
+priv fn tzif_parse_block(
+    bytes: [u8],
+    h: TzifHeader,
+    b: TzifLayout,
+    tsize: u64,
+    move footer: Option<PosixTz>,
+    name: str,
+) -> TzifData fails { ParseError } {
+    if h.leapcnt != 0u64 {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let transitions: Vec<i64> = Vec.with_capacity<i64>(h.timecnt)
+    let transition_types: Vec<u8> = Vec.with_capacity<u8>(h.timecnt)
+    let prev: i64 = 0i64
+    for i in 0u64..h.timecnt {
+        let t_off: u64 = b.trans_off + i * tsize
+        let t: i64 = if tsize == 4u64 {
+            std.bytes.load_i32_be(bytes, t_off).to_i64()
+        } else {
+            std.bytes.load_i64_be(bytes, t_off)
+        }
+        if i > 0u64 && t <= prev {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        prev = t
+        transitions.push(t)
+        let tidx: u8 = bytes[b.idx_off + i]
+        if tidx.to_u64() >= h.typecnt {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        transition_types.push(tidx)
+    }
+
+    let chars_end: u64 = b.chars_off + h.charcnt
+    if bytes[chars_end - 1u64] != 0u8 {
+        fail ParseError.InvalidTimezone(name.clone())
+    }
+    let types: Vec<ZoneInfo> = Vec.with_capacity<ZoneInfo>(h.typecnt)
+    let max_abs: i64 = 0i64
+    for i in 0u64..h.typecnt {
+        let rec: u64 = b.ttinfo_off + i * 6u64
+        let utoff: i32 = std.bytes.load_i32_be(bytes, rec)
+        if utoff == std.i32.MIN {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        let dst_b: u8 = bytes[rec + 4u64]
+        if dst_b > 1u8 {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        let desig: u64 = bytes[rec + 5u64].to_u64()
+        if desig >= h.charcnt {
+            fail ParseError.InvalidTimezone(name.clone())
+        }
+        let s: u64 = b.chars_off + desig
+        let e: u64 = s
+        while e < chars_end && bytes[e] != 0u8 {
+            e += 1u64
+        }
+        let abbrev: str = std.text.from_utf8_lossy(bytes[s..e])
+        let abs_o: i64 = if utoff < 0i32 { -(utoff.to_i64()) } else { utoff.to_i64() }
+        if abs_o > max_abs { max_abs = abs_o }
+        types.push(ZoneInfo { offset_secs: utoff, is_dst: dst_b == 1u8, abbrev })
+    }
+    if footer is .Some(f) {
+        let so: i64 = if f.std_info.offset_secs < 0i32 { -(f.std_info.offset_secs.to_i64()) } else { f.std_info.offset_secs.to_i64() }
+        if so > max_abs { max_abs = so }
+        if f.dst is .Some(d) {
+            let doff: i64 = if d.info.offset_secs < 0i32 { -(d.info.offset_secs.to_i64()) } else { d.info.offset_secs.to_i64() }
+            if doff > max_abs { max_abs = doff }
+        }
+    }
+    TzifData { transitions, transition_types, types, footer: move footer, max_abs_offset: max_abs }
+}
+
+priv fn tzif_offset_at(d: TzifData, unix_secs: i64) -> ZoneInfo {
+    let n: u64 = d.transitions.len()
+    if n == 0u64 {
+        return match d.footer {
+            .Some(f) => posix_offset_at(f, unix_secs),
+            .None => d.types[0u64].clone(),
+        }
+    }
+    if unix_secs < d.transitions[0u64] {
+        return d.types[0u64].clone()
+    }
+    if unix_secs >= d.transitions[n - 1u64] {
+        return match d.footer {
+            .Some(f) => posix_offset_at(f, unix_secs),
+            .None => d.types[d.transition_types[n - 1u64].to_u64()].clone(),
+        }
+    }
+    let lo: u64 = 0u64
+    let hi: u64 = n - 1u64
+    while lo + 1u64 < hi {
+        let mid: u64 = lo + (hi - lo) / 2u64
+        if d.transitions[mid] <= unix_secs {
+            lo = mid
+        } else {
+            hi = mid
+        }
+    }
+    d.types[d.transition_types[lo].to_u64()].clone()
+}
+
+priv fn tzif_resolve_local(d: TzifData, local_unix_secs: i64) -> LocalResolve {
+    let n: u64 = d.transitions.len()
+    if n == 0u64 {
+        return match d.footer {
+            .Some(f) => posix_resolve_local(f, local_unix_secs),
+            .None => .Unique(d.types[0u64].clone()),
+        }
+    }
+    let last_t: i64 = d.transitions[n - 1u64]
+    if d.footer is .Some(f) {
+        if local_unix_secs - d.max_abs_offset > last_t {
+            return posix_resolve_local(f, local_unix_secs)
+        }
+    }
+    let lo: i64 = local_unix_secs - d.max_abs_offset
+    let hi: i64 = local_unix_secs + d.max_abs_offset
+    let first_match: Option<ZoneInfo> = .None
+    let last_match: Option<ZoneInfo> = .None
+    let gap_res: Option<LocalResolve> = .None
+
+    let has_footer: bool = d.footer is .Some(_)
+    let count: u64 = if has_footer { n } else { n + 1u64 }
+    for k in 0u64..count {
+        let a_inf: bool = k == 0u64
+        let a: i64 = if a_inf { 0i64 } else { d.transitions[k - 1u64] }
+        let b_inf: bool = k == n
+        let b: i64 = if b_inf { 0i64 } else { d.transitions[k] }
+        if !b_inf && b < lo { continue }
+        if !a_inf && a > hi { break }
+
+        let idx: u64 = if k == 0u64 { 0u64 } else { d.transition_types[k - 1u64].to_u64() }
+        let info: ZoneInfo = d.types[idx].clone()
+        let off: i64 = info.offset_secs.to_i64()
+
+        if !a_inf {
+            let pidx: u64 = if k == 1u64 { 0u64 } else { d.transition_types[k - 2u64].to_u64() }
+            let pinfo: ZoneInfo = d.types[pidx].clone()
+            let poff: i64 = pinfo.offset_secs.to_i64()
+            if off > poff && local_unix_secs >= a + poff && local_unix_secs < a + off {
+                gap_res = .Some(.Gap { before: pinfo, after: info.clone(), gap_secs: off - poff })
+            }
+        }
+        let in_start: bool = a_inf || local_unix_secs >= a + off
+        let in_end: bool = b_inf || local_unix_secs < b + off
+        if in_start && in_end {
+            if first_match is .None {
+                first_match = .Some(info)
+            } else {
+                last_match = .Some(info)
+            }
+        }
+    }
+
+    if first_match is .Some(earlier) {
+        if last_match is .Some(later) {
+            return .Ambiguous { earlier, later }
+        }
+        return .Unique(earlier)
+    }
+    if gap_res is .Some(g) {
+        return g
+    }
+    if d.footer is .Some(f) {
+        return posix_resolve_local(f, local_unix_secs)
+    }
+    .Unique(tzif_offset_at(d, local_unix_secs))
+}
+
+// ============================================================================
+// Built-in Pure IANA Timezone Database (historical + modern DST rules)
+// ============================================================================
+
+priv struct RegimeSpecs {
+    priv std_spec: str
+    priv pre_spec: str
+    priv post_spec: str
+}
+
+priv fn must_posix(spec: str) -> PosixTz {
+    try {
+        parse_posix_tz_str(spec)?
+    } catch {
+        ParseError.InvalidTimezone(_) => PosixTz {
+            raw: "UTC0",
+            std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
+            dst: .None,
+        }
+        ParseError.InvalidDateTime { .. }
+        | ParseError.InvalidDateTimeFormat(_)
+        | ParseError.InvalidDateTimeInTimezone { .. }
+        | ParseError.AmbiguousDateTimeInTimezone { .. }
+        | ParseError.InvalidFrequency(_)
+        | ParseError.InvalidWeekday(_)
+        | ParseError.InvalidWeekdayStart(_)
+        | ParseError.InvalidInterval(_)
+        | ParseError.InvalidCount(_)
+        | ParseError.InvalidByHour(_)
+        | ParseError.InvalidByMinute(_)
+        | ParseError.InvalidBySecond(_)
+        | ParseError.InvalidByMonth(_)
+        | ParseError.InvalidByMonthDay(_)
+        | ParseError.InvalidByYearDay(_)
+        | ParseError.InvalidByWeekNo(_)
+        | ParseError.InvalidBySetPos(_)
+        | ParseError.InvalidByEaster(_)
+        | ParseError.MissingProperty(_)
+        | ParseError.InvalidParameterFormat(_)
+        | ParseError.UnrecognizedParameter(_)
+        | ParseError.DuplicateProperty(_)
+        | ParseError.MissingStartDate
+        | ParseError.MissingDateGenerationRules
+        | ParseError.PropertyParametersNotSupported(_)
+        | ParseError.UnrecognizedPropertyName(_)
+        | ParseError.ParameterValueMismatch { .. } => PosixTz {
+            raw: "UTC0",
+            std_info: ZoneInfo { offset_secs: 0i32, is_dst: false, abbrev: "UTC" },
+            dst: .None,
+        },
+    }
+}
+
+priv fn make_us_zone(name: str, specs: RegimeSpecs) -> Tz {
+    let rs: Vec<TzRegime> = [
+        TzRegime { from_year: -10000i32, posix: must_posix(specs.std_spec) },
+        TzRegime { from_year: 1967i32, posix: must_posix(specs.pre_spec) },
+        TzRegime { from_year: 2007i32, posix: must_posix(specs.post_spec) },
+    ]
+    Tz { name: name.clone(), kind: .Regimes(rs) }
+}
+
+priv fn make_eu_zone(name: str, specs: RegimeSpecs) -> Tz {
+    let rs: Vec<TzRegime> = [
+        TzRegime { from_year: -10000i32, posix: must_posix(specs.std_spec) },
+        TzRegime { from_year: 1981i32, posix: must_posix(specs.pre_spec) },
+        TzRegime { from_year: 1996i32, posix: must_posix(specs.post_spec) },
+    ]
+    Tz { name: name.clone(), kind: .Regimes(rs) }
+}
+
+priv fn make_posix_zone(name: str, spec: str) -> Tz {
+    Tz { name: name.clone(), kind: .Posix(must_posix(spec)) }
+}
+
+priv fn make_fixed_zone(name: str, offset_secs: i32, abbrev: str) -> Tz {
+    Tz { name: name.clone(), kind: .Fixed { offset_secs, abbrev: abbrev.clone() } }
+}
+
+priv fn lookup_builtin_iana(name: str) -> Option<Tz> {
+    // --- North America (US & Canada with 1987-2006 vs 2007+ DST history) ---
+    if name == "America/New_York" || name == "US/Eastern" || name == "America/Toronto"
+        || name == "America/Detroit" || name == "America/Indiana/Indianapolis"
+        || name == "America/Montreal" || name == "America/Nassau" || name == "EST5EDT"
+    {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "EST5", pre_spec: "EST5EDT,M4.1.0/2,M10.5.0/2", post_spec: "EST5EDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Chicago" || name == "US/Central" || name == "America/Winnipeg"
+        || name == "America/Menominee" || name == "CST6CDT"
+    {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "CST6", pre_spec: "CST6CDT,M4.1.0/2,M10.5.0/2", post_spec: "CST6CDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Denver" || name == "US/Mountain" || name == "America/Edmonton"
+        || name == "America/Boise" || name == "MST7MDT"
+    {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "MST7", pre_spec: "MST7MDT,M4.1.0/2,M10.5.0/2", post_spec: "MST7MDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Los_Angeles" || name == "America/Vancouver" || name == "US/Pacific"
+        || name == "America/Tijuana" || name == "PST8PDT"
+    {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "PST8", pre_spec: "PST8PDT,M4.1.0/2,M10.5.0/2", post_spec: "PST8PDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Anchorage" || name == "US/Alaska" || name == "America/Juneau" {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "AKST9", pre_spec: "AKST9AKDT,M4.1.0/2,M10.5.0/2", post_spec: "AKST9AKDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Halifax" || name == "Canada/Atlantic" || name == "Atlantic/Bermuda" {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "AST4", pre_spec: "AST4ADT,M4.1.0/2,M10.5.0/2", post_spec: "AST4ADT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/St_Johns" || name == "Canada/Newfoundland" {
+        return .Some(make_us_zone(name, RegimeSpecs { std_spec: "NST3:30", pre_spec: "NST3:30NDT,M4.1.0/2,M10.5.0/2", post_spec: "NST3:30NDT,M3.2.0/2,M11.1.0/2" }))
+    }
+    if name == "America/Phoenix" || name == "America/Hermosillo" || name == "US/Arizona" || name == "MST" {
+        return .Some(make_fixed_zone(name, -25200i32, "MST"))
+    }
+    if name == "Pacific/Honolulu" || name == "US/Hawaii" || name == "HST" {
+        return .Some(make_fixed_zone(name, -36000i32, "HST"))
+    }
+    if name == "America/Regina" || name == "America/Guatemala" || name == "America/Costa_Rica"
+        || name == "America/Mexico_City" || name == "America/Monterrey"
+    {
+        return .Some(make_fixed_zone(name, -21600i32, "CST"))
+    }
+    if name == "America/Bogota" || name == "America/Lima" || name == "America/Panama"
+        || name == "America/Guayaquil" || name == "America/Cancun" || name == "EST"
+    {
+        return .Some(make_fixed_zone(name, -18000i32, "-05"))
+    }
+    if name == "America/Caracas" || name == "America/La_Paz" || name == "America/Puerto_Rico"
+        || name == "America/Santo_Domingo" || name == "America/Manaus"
+    {
+        return .Some(make_fixed_zone(name, -14400i32, "-04"))
+    }
+
+    // --- South America ---
+    if name == "America/Sao_Paulo" || name == "Brazil/East" {
+        // Brazil used DST through Feb 2019, then fixed UTC-3 from 2019 onward.
+        let rs: Vec<TzRegime> = [
+            TzRegime { from_year: -10000i32, posix: must_posix("<-03>3") },
+            TzRegime { from_year: 2008i32, posix: must_posix("<-03>3<-02>,M10.3.0/0,M2.3.0/0") },
+            TzRegime { from_year: 2019i32, posix: must_posix("<-03>3") },
+        ]
+        return .Some(Tz { name: name.clone(), kind: .Regimes(rs) })
+    }
+    if name == "America/Argentina/Buenos_Aires" || name == "America/Buenos_Aires"
+        || name == "America/Montevideo" || name == "America/Fortaleza" || name == "America/Recife"
+        || name == "America/Bahia" || name == "America/Belem"
+    {
+        return .Some(make_fixed_zone(name, -10800i32, "-03"))
+    }
+    if name == "America/Santiago" {
+        return .Some(make_posix_zone(name, "<-04>4<-03>,M9.1.6/24,M4.1.6/24"))
+    }
+    if name == "America/Noronha" {
+        return .Some(make_fixed_zone(name, -7200i32, "-02"))
+    }
+
+    // --- Europe (with EU 1981-1995 vs 1996+ DST history) ---
+    if name == "Europe/London" || name == "Europe/Belfast" || name == "GB" || name == "Europe/Guernsey"
+        || name == "Europe/Jersey" || name == "Europe/Isle_of_Man"
+    {
+        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "GMT0", pre_spec: "GMT0BST,M3.5.0/1,M10.4.0/2", post_spec: "GMT0BST,M3.5.0/1,M10.5.0/2" }))
+    }
+    if name == "Europe/Dublin" || name == "Eire" {
+        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "GMT0", pre_spec: "GMT0IST,M3.5.0/1,M10.4.0/2", post_spec: "GMT0IST,M3.5.0/1,M10.5.0/2" }))
+    }
+    if name == "Europe/Lisbon" || name == "Atlantic/Canary" || name == "Atlantic/Madeira" || name == "WET" {
+        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "WET0", pre_spec: "WET0WEST,M3.5.0/1,M9.5.0/2", post_spec: "WET0WEST,M3.5.0/1,M10.5.0/2" }))
+    }
+    if name == "Atlantic/Reykjavik" || name == "Africa/Abidjan" || name == "Africa/Accra" {
+        return .Some(make_fixed_zone(name, 0i32, "GMT"))
+    }
+    if name == "Europe/Berlin" || name == "Europe/Paris" || name == "Europe/Amsterdam"
+        || name == "Europe/Brussels" || name == "Europe/Madrid" || name == "Europe/Rome"
+        || name == "Europe/Vienna" || name == "Europe/Zurich" || name == "Europe/Warsaw"
+        || name == "Europe/Prague" || name == "Europe/Stockholm" || name == "Europe/Oslo"
+        || name == "Europe/Copenhagen" || name == "Europe/Budapest" || name == "Europe/Luxembourg"
+        || name == "Europe/Belgrade" || name == "Europe/Zagreb" || name == "Europe/Ljubljana"
+        || name == "Europe/Bratislava" || name == "Europe/Malta" || name == "Europe/Monaco"
+        || name == "CET"
+    {
+        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "CET-1", pre_spec: "CET-1CEST,M3.5.0/2,M9.5.0/3", post_spec: "CET-1CEST,M3.5.0/2,M10.5.0/3" }))
+    }
+    if name == "Europe/Athens" || name == "Europe/Helsinki" || name == "Europe/Bucharest"
+        || name == "Europe/Sofia" || name == "Europe/Tallinn" || name == "Europe/Riga"
+        || name == "Europe/Vilnius" || name == "Europe/Kyiv" || name == "Europe/Kiev"
+        || name == "Europe/Chisinau" || name == "Asia/Nicosia" || name == "EET"
+    {
+        return .Some(make_eu_zone(name, RegimeSpecs { std_spec: "EET-2", pre_spec: "EET-2EEST,M3.5.0/3,M9.5.0/4", post_spec: "EET-2EEST,M3.5.0/3,M10.5.0/4" }))
+    }
+    if name == "Europe/Moscow" || name == "Europe/Minsk" || name == "Europe/Istanbul" || name == "Asia/Istanbul" {
+        return .Some(make_fixed_zone(name, 10800i32, "+03"))
+    }
+
+    // --- Africa & Middle East ---
+    if name == "Africa/Lagos" || name == "Africa/Algiers" || name == "Africa/Tunis" || name == "Africa/Casablanca" {
+        return .Some(make_fixed_zone(name, 3600i32, "+01"))
+    }
+    if name == "Africa/Johannesburg" || name == "Africa/Cairo" || name == "Africa/Harare" || name == "Africa/Maputo" {
+        return .Some(make_fixed_zone(name, 7200i32, "+02"))
+    }
+    if name == "Africa/Nairobi" || name == "Asia/Riyadh" || name == "Asia/Baghdad" || name == "Asia/Qatar" {
+        return .Some(make_fixed_zone(name, 10800i32, "+03"))
+    }
+    if name == "Asia/Jerusalem" || name == "Asia/Tel_Aviv" {
+        return .Some(make_posix_zone(name, "IST-2IDT,M3.4.4/26,M10.5.0/2"))
+    }
+    if name == "Asia/Tehran" {
+        return .Some(make_fixed_zone(name, 12600i32, "+0330"))
+    }
+    if name == "Asia/Dubai" || name == "Asia/Muscat" || name == "Asia/Baku" || name == "Asia/Tbilisi" {
+        return .Some(make_fixed_zone(name, 14400i32, "+04"))
+    }
+    if name == "Asia/Kabul" {
+        return .Some(make_fixed_zone(name, 16200i32, "+0430"))
+    }
+
+    // --- Asia ---
+    if name == "Asia/Karachi" || name == "Asia/Tashkent" || name == "Asia/Yekaterinburg" {
+        return .Some(make_fixed_zone(name, 18000i32, "+05"))
+    }
+    if name == "Asia/Kolkata" || name == "Asia/Calcutta" || name == "Asia/Colombo" {
+        return .Some(make_fixed_zone(name, 19800i32, "IST"))
+    }
+    if name == "Asia/Kathmandu" || name == "Asia/Katmandu" {
+        return .Some(make_fixed_zone(name, 20700i32, "+0545"))
+    }
+    if name == "Asia/Dhaka" || name == "Asia/Almaty" {
+        return .Some(make_fixed_zone(name, 21600i32, "+06"))
+    }
+    if name == "Asia/Yangon" || name == "Asia/Rangoon" {
+        return .Some(make_fixed_zone(name, 23400i32, "+0630"))
+    }
+    if name == "Asia/Bangkok" || name == "Asia/Jakarta" || name == "Asia/Ho_Chi_Minh" || name == "Asia/Saigon" {
+        return .Some(make_fixed_zone(name, 25200i32, "+07"))
+    }
+    if name == "Asia/Shanghai" || name == "Asia/Hong_Kong" || name == "Asia/Singapore"
+        || name == "Asia/Taipei" || name == "Asia/Manila" || name == "Asia/Kuala_Lumpur"
+        || name == "Asia/Macau" || name == "Asia/Chongqing" || name == "Australia/Perth"
+    {
+        return .Some(make_fixed_zone(name, 28800i32, "+08"))
+    }
+    if name == "Asia/Tokyo" || name == "Asia/Seoul" || name == "Japan" {
+        return .Some(make_fixed_zone(name, 32400i32, "JST"))
+    }
+
+    // --- Oceania (Southern hemisphere DST!) ---
+    if name == "Australia/Darwin" {
+        return .Some(make_fixed_zone(name, 34200i32, "ACST"))
+    }
+    if name == "Australia/Adelaide" {
+        return .Some(make_posix_zone(name, "ACST-9:30ACDT,M10.1.0/2,M4.1.0/3"))
+    }
+    if name == "Australia/Brisbane" || name == "Australia/Lindeman" {
+        return .Some(make_fixed_zone(name, 36000i32, "AEST"))
+    }
+    if name == "Australia/Sydney" || name == "Australia/Melbourne" || name == "Australia/Hobart"
+        || name == "Australia/Canberra" || name == "Australia/Currie"
+    {
+        return .Some(make_posix_zone(name, "AEST-10AEDT,M10.1.0/2,M4.1.0/3"))
+    }
+    if name == "Pacific/Auckland" || name == "NZ" {
+        return .Some(make_posix_zone(name, "NZST-12NZDT,M9.5.0/2,M4.1.0/3"))
+    }
+    if name == "Pacific/Chatham" {
+        return .Some(make_posix_zone(name, "<+1245>-12:45<+1345>,M9.5.0/2:45,M4.1.0/3:45"))
+    }
+    if name == "Pacific/Fiji" {
+        return .Some(make_fixed_zone(name, 43200i32, "+12"))
+    }
+
+    .None
+}

@@ -1,0 +1,430 @@
+/// Engine, RRuleSet, DST, TZif, leap year, query operations, and upstream regression tests.
+namespace rrule
+
+test "leap year: Feb 29 yearly skips non-leap years including 1900 and hits 2000" {
+    // 1896 (leap) -> 1900 (NOT leap!) -> 1904 (leap)
+    let set1: RRuleSet = RRuleSet.parse(
+        "DTSTART:18960229T120000Z\nRRULE:FREQ=YEARLY;COUNT=3"
+    )?
+    let d1: Vec<DateTime> = set1.all(10u64).dates
+    assert d1.len() == 3u64
+    assert d1[0u64].to_rfc3339() == "1896-02-29T12:00:00Z"
+    assert d1[1u64].to_rfc3339() == "1904-02-29T12:00:00Z"
+    assert d1[2u64].to_rfc3339() == "1908-02-29T12:00:00Z"
+
+    // 1996 (leap) -> 2000 (leap, divisible by 400!) -> 2004 (leap)
+    let set2: RRuleSet = RRuleSet.parse(
+        "DTSTART:19960229T120000Z\nRRULE:FREQ=YEARLY;COUNT=4"
+    )?
+    let d2: Vec<DateTime> = set2.all(10u64).dates
+    assert d2.len() == 4u64
+    assert d2[0u64].to_rfc3339() == "1996-02-29T12:00:00Z"
+    assert d2[1u64].to_rfc3339() == "2000-02-29T12:00:00Z"
+    assert d2[2u64].to_rfc3339() == "2004-02-29T12:00:00Z"
+    assert d2[3u64].to_rfc3339() == "2008-02-29T12:00:00Z"
+}
+
+test "months of 28/29/30/31 days: BYMONTHDAY=31 and BYMONTHDAY=-1 without drift" {
+    let s31: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240131T100000Z\nRRULE:FREQ=MONTHLY;COUNT=5"
+    )?
+    let d31: Vec<DateTime> = s31.all(10u64).dates
+    assert d31.len() == 5u64
+    assert d31[0u64].to_rfc3339() == "2024-01-31T10:00:00Z"
+    assert d31[1u64].to_rfc3339() == "2024-03-31T10:00:00Z"
+    assert d31[2u64].to_rfc3339() == "2024-05-31T10:00:00Z"
+    assert d31[3u64].to_rfc3339() == "2024-07-31T10:00:00Z"
+    assert d31[4u64].to_rfc3339() == "2024-08-31T10:00:00Z"
+
+    let slast: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240131T100000Z\nRRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=5"
+    )?
+    let dlast: Vec<DateTime> = slast.all(10u64).dates
+    assert dlast.len() == 5u64
+    assert dlast[0u64].to_rfc3339() == "2024-01-31T10:00:00Z"
+    assert dlast[1u64].to_rfc3339() == "2024-02-29T10:00:00Z"
+    assert dlast[2u64].to_rfc3339() == "2024-03-31T10:00:00Z"
+    assert dlast[3u64].to_rfc3339() == "2024-04-30T10:00:00Z"
+    assert dlast[4u64].to_rfc3339() == "2024-05-31T10:00:00Z"
+}
+
+test "byweekno: week 1, 52, 53, and -1 cross-year spillover (rrule-rs parity)" {
+    let dt: DateTime = DateTime.utc(1997i32, 9u8, 2u8, 9u8, 0u8, 0u8)?
+
+    // BYWEEKNO=1;BYDAY=MO -> 1997-12-29 (ISO week 1 of 1998!), 1999-01-04, 2000-01-03
+    let w1: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_week_no([1i8]).with_by_weekday([.Every(.Mon)]).validate(dt)?.all_unchecked()
+    assert w1.len() == 3u64
+    assert w1[0u64].to_rfc3339() == "1997-12-29T09:00:00Z"
+    assert w1[1u64].to_rfc3339() == "1999-01-04T09:00:00Z"
+    assert w1[2u64].to_rfc3339() == "2000-01-03T09:00:00Z"
+
+    // BYWEEKNO=52;BYDAY=SU -> 1997-12-28, 1998-12-27, 2000-01-02
+    let w52: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_week_no([52i8]).with_by_weekday([.Every(.Sun)]).validate(dt)?.all_unchecked()
+    assert w52.len() == 3u64
+    assert w52[0u64].to_rfc3339() == "1997-12-28T09:00:00Z"
+    assert w52[1u64].to_rfc3339() == "1998-12-27T09:00:00Z"
+    assert w52[2u64].to_rfc3339() == "2000-01-02T09:00:00Z"
+
+    // BYWEEKNO=-1;BYDAY=SU -> 1997-12-28, 1999-01-03, 2000-01-02
+    let wneg: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_week_no([-1i8]).with_by_weekday([.Every(.Sun)]).validate(dt)?.all_unchecked()
+    assert wneg.len() == 3u64
+    assert wneg[0u64].to_rfc3339() == "1997-12-28T09:00:00Z"
+    assert wneg[1u64].to_rfc3339() == "1999-01-03T09:00:00Z"
+    assert wneg[2u64].to_rfc3339() == "2000-01-02T09:00:00Z"
+
+    // BYWEEKNO=53;BYDAY=MO -> 1998-12-28, 2004-12-27, 2009-12-28
+    let w53: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_week_no([53i8]).with_by_weekday([.Every(.Mon)]).validate(dt)?.all_unchecked()
+    assert w53.len() == 3u64
+    assert w53[0u64].to_rfc3339() == "1998-12-28T09:00:00Z"
+    assert w53[1u64].to_rfc3339() == "2004-12-27T09:00:00Z"
+    assert w53[2u64].to_rfc3339() == "2009-12-28T09:00:00Z"
+}
+
+test "byyearday negative values and leap year day 366" {
+    let dt: DateTime = DateTime.utc(1997i32, 9u8, 2u8, 9u8, 0u8, 0u8)?
+    let ds: Vec<DateTime> = RRule.new(.Yearly)
+        .with_count(4u32)
+        .with_by_year_day([-365i16, -266i16, -166i16, -1i16])
+        .validate(dt)?
+        .all_unchecked()
+    assert ds.len() == 4u64
+    assert ds[0u64].to_rfc3339() == "1997-12-31T09:00:00Z"
+    assert ds[1u64].to_rfc3339() == "1998-01-01T09:00:00Z"
+    assert ds[2u64].to_rfc3339() == "1998-04-10T09:00:00Z"
+    assert ds[3u64].to_rfc3339() == "1998-07-19T09:00:00Z"
+
+    // Day 366 only occurs in leap years
+    let d366: Vec<DateTime> = RRule.new(.Yearly)
+        .with_count(2u32)
+        .with_by_year_day([366i16])
+        .validate(DateTime.utc(2020i32, 1u8, 1u8, 0u8, 0u8, 0u8)?)?
+        .all_unchecked()
+    assert d366.len() == 2u64
+    assert d366[0u64].to_rfc3339() == "2020-12-31T00:00:00Z"
+    assert d366[1u64].to_rfc3339() == "2024-12-31T00:00:00Z"
+}
+
+test "byday: mixed plain and ordinal union (MO,2FR) and 5th-to-last (-5MO)" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=MONTHLY;BYDAY=MO,2FR;COUNT=6"
+    )?
+    let ds: Vec<DateTime> = set.all(10u64).dates
+    assert ds.len() == 6u64
+    assert ds[0u64].to_rfc3339() == "2024-01-01T09:00:00Z"
+    assert ds[1u64].to_rfc3339() == "2024-01-08T09:00:00Z"
+    assert ds[2u64].to_rfc3339() == "2024-01-12T09:00:00Z"
+    assert ds[3u64].to_rfc3339() == "2024-01-15T09:00:00Z"
+    assert ds[4u64].to_rfc3339() == "2024-01-22T09:00:00Z"
+    assert ds[5u64].to_rfc3339() == "2024-01-29T09:00:00Z"
+
+    // Jan 2024 has 5 Mondays (1, 8, 15, 22, 29), so -5MO is Jan 1; Feb 2024 has 4 Mondays (skipped)
+    let neg5: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=MONTHLY;BYDAY=-5MO;COUNT=2"
+    )?
+    let d5: Vec<DateTime> = neg5.all(10u64).dates
+    assert d5.len() == 2u64
+    assert d5[0u64].to_rfc3339() == "2024-01-01T09:00:00Z"
+    assert d5[1u64].to_rfc3339() == "2024-04-01T09:00:00Z"
+}
+
+test "bysecond, byminute, byhour, and secondly/minutely/hourly intervals" {
+    let dt: DateTime = DateTime.utc(1960i32, 1u8, 1u8, 9u8, 0u8, 0u8)?
+
+    let sec: Vec<DateTime> = RRule.new(.Secondly).with_interval(15u16).with_count(4u32).validate(dt)?.all_unchecked()
+    assert sec.len() == 4u64
+    assert sec[0u64].to_rfc3339() == "1960-01-01T09:00:00Z"
+    assert sec[3u64].to_rfc3339() == "1960-01-01T09:00:45Z"
+
+    // Unreachable BYHOUR with INTERVAL=24 starting at hour 9 (only ever hits hour 9!) -> terminates cleanly
+    let unreach: ValidatedRRule = RRule.new(.Hourly).with_interval(24u16).with_by_hour([10u8]).with_count(3u32).validate(dt)?
+    assert unreach.all(10u64).dates.len() == 0u64
+
+    // Yearly BYSETPOS with multi-hour timeset
+    let setpos: Vec<DateTime> = RRule.new(.Yearly)
+        .with_count(3u32)
+        .with_by_month_day([15i8])
+        .with_by_hour([6u8, 18u8])
+        .with_by_set_pos([3i32, -3i32])
+        .validate(DateTime.utc(1997i32, 9u8, 2u8, 9u8, 0u8, 0u8)?)?
+        .all_unchecked()
+    assert setpos.len() == 3u64
+    assert setpos[0u64].to_rfc3339() == "1997-11-15T18:00:00Z"
+    assert setpos[1u64].to_rfc3339() == "1998-02-15T06:00:00Z"
+    assert setpos[2u64].to_rfc3339() == "1998-11-15T18:00:00Z"
+}
+
+test "byeaster extension (Easter Sunday, +1 Easter Monday, -2 Good Friday)" {
+    let dt: DateTime = DateTime.utc(1997i32, 9u8, 2u8, 9u8, 0u8, 0u8)?
+    let easter: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_easter(0i16).validate(dt)?.all_unchecked()
+    assert easter.len() == 3u64
+    assert easter[0u64].to_rfc3339() == "1998-04-12T09:00:00Z"
+    assert easter[1u64].to_rfc3339() == "1999-04-04T09:00:00Z"
+    assert easter[2u64].to_rfc3339() == "2000-04-23T09:00:00Z"
+
+    let good_fri: Vec<DateTime> = RRule.new(.Yearly).with_count(3u32).with_by_easter(-2i16).validate(dt)?.all_unchecked()
+    assert good_fri[0u64].to_rfc3339() == "1998-04-10T09:00:00Z"
+    assert good_fri[1u64].to_rfc3339() == "1999-04-02T09:00:00Z"
+    assert good_fri[2u64].to_rfc3339() == "2000-04-21T09:00:00Z"
+}
+
+test "rruleset: deduplicated merge of multiple RRULEs + RDATEs minus EXDATEs and EXRULEs" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=5\nRRULE:FREQ=DAILY;INTERVAL=2;COUNT=4\nRDATE:20240103T090000Z,20240106T090000Z\nEXDATE:20240102T090000Z\nEXRULE:FREQ=WEEKLY;BYDAY=TH;COUNT=2"
+    )?
+    // RRULE1: Jan 1, 2, 3, 4, 5
+    // RRULE2: Jan 1, 3, 5, 7
+    // RDATE:  Jan 3 (dup!), Jan 6
+    // Union deduped: Jan 1, 2, 3, 4, 5, 6, 7
+    // EXDATE: Jan 2
+    // EXRULE (Thu): Jan 4 (Thu), Jan 11 (Thu)
+    // Remaining: Jan 1, 3, 5, 6, 7
+    let ds: Vec<DateTime> = set.all(50u64).dates
+    assert ds.len() == 5u64
+    assert ds[0u64].to_rfc3339() == "2024-01-01T09:00:00Z"
+    assert ds[1u64].to_rfc3339() == "2024-01-03T09:00:00Z"
+    assert ds[2u64].to_rfc3339() == "2024-01-05T09:00:00Z"
+    assert ds[3u64].to_rfc3339() == "2024-01-06T09:00:00Z"
+    assert ds[4u64].to_rfc3339() == "2024-01-07T09:00:00Z"
+}
+
+test "rruleset: cross-timezone EXDATE and EXRULE with Paris/UTC" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=Europe/Paris:20201214T093000\nRRULE:FREQ=WEEKLY;UNTIL=20210308T083000Z;INTERVAL=2;BYDAY=MO;WKST=MO\nEXDATE;TZID=Europe/Paris:20201228T093000,20210125T093000,20210208T093000"
+    )?
+    let ds: Vec<DateTime> = set.all(100u64).dates
+    assert ds.len() == 4u64
+    assert ds[0u64].to_rfc3339_offset() == "2020-12-14T09:30:00+01:00"
+    assert ds[1u64].to_rfc3339_offset() == "2021-01-11T09:30:00+01:00"
+    assert ds[2u64].to_rfc3339_offset() == "2021-02-22T09:30:00+01:00"
+    assert ds[3u64].to_rfc3339_offset() == "2021-03-08T09:30:00+01:00"
+
+    // Cross-timezone EXDATE: DTSTART in UTC (12:00Z), EXDATE in Europe/Berlin (13:00+01:00 == 12:00Z)
+    let cross: RRuleSet = RRuleSet.parse(
+        "DTSTART:20120201T120000Z\nRRULE:FREQ=DAILY;COUNT=4\nEXDATE;TZID=Europe/Berlin:20120202T130000,20120203T130000"
+    )?
+    let cd: Vec<DateTime> = cross.all(20u64).dates
+    assert cd.len() == 2u64
+    assert cd[0u64].to_rfc3339() == "2012-02-01T12:00:00Z"
+    assert cd[1u64].to_rfc3339() == "2012-02-04T12:00:00Z"
+}
+
+test "queries: between, after, before (inclusive & exclusive) and std.Iter for-loop" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=10"
+    )?
+    let d3: DateTime = DateTime.utc(2024i32, 1u8, 3u8, 9u8, 0u8, 0u8)?
+    let d6: DateTime = DateTime.utc(2024i32, 1u8, 6u8, 9u8, 0u8, 0u8)?
+
+    let b_inc: Vec<DateTime> = set.between(d3, d6, true)
+    assert b_inc.len() == 4u64
+    assert b_inc[0u64] == d3
+    assert b_inc[3u64] == d6
+
+    let b_exc: Vec<DateTime> = set.between(d3, d6, false)
+    assert b_exc.len() == 2u64
+    assert b_exc[0u64].day == 4u8
+    assert b_exc[1u64].day == 5u8
+
+    assert set.after(d3, true) == .Some(d3.clone())
+    assert set.after(d3, false) == .Some(DateTime.utc(2024i32, 1u8, 4u8, 9u8, 0u8, 0u8)?)
+    assert set.before(d6, true) == .Some(d6.clone())
+    assert set.before(d6, false) == .Some(DateTime.utc(2024i32, 1u8, 5u8, 9u8, 0u8, 0u8)?)
+
+    // Builder range filters (`with_after` + `with_before`)
+    let ranged: RRuleSet = set.clone().with_after(d3).with_before(d6)
+    assert ranged.all(100u64).dates == b_inc
+
+    // On-demand `std.Iter` walk using `for dt in set.iter()`
+    let count: u64 = 0u64
+    for dt in set.iter() {
+        count += 1u64
+        if dt.day == 5u8 { break }
+    }
+    assert count == 5u64
+}
+
+test "dst: America/Vancouver spring-forward gap shifts cleanly (rrule-rs daylight_savings_1)" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=America/Vancouver:20210301T022210\nRRULE:FREQ=DAILY;COUNT=30"
+    )?
+    let ds: Vec<DateTime> = set.all_unchecked()
+    assert ds.len() == 30u64
+    assert ds[12u64].to_rfc3339_offset() == "2021-03-13T02:22:10-08:00"
+    // 2021-03-14 02:22:10 does not exist -> shifts forward by +1h into PDT (-07:00)
+    assert ds[13u64].to_rfc3339_offset() == "2021-03-14T03:22:10-07:00"
+    assert ds[14u64].to_rfc3339_offset() == "2021-03-15T02:22:10-07:00"
+    assert ds[29u64].to_rfc3339_offset() == "2021-03-30T02:22:10-07:00"
+}
+
+test "dst: America/New_York fall-back fold yields once with earlier offset (no duplication)" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=America/New_York:20211105T013000\nRRULE:FREQ=DAILY;COUNT=5"
+    )?
+    let ds: Vec<DateTime> = set.all_unchecked()
+    assert ds.len() == 5u64
+    assert ds[0u64].to_rfc3339_offset() == "2021-11-05T01:30:00-04:00"
+    assert ds[1u64].to_rfc3339_offset() == "2021-11-06T01:30:00-04:00"
+    // 2021-11-07 01:30 occurs twice; RFC 5545 picks first (earlier = EDT -04:00) once!
+    assert ds[2u64].to_rfc3339_offset() == "2021-11-07T01:30:00-04:00"
+    assert ds[3u64].to_rfc3339_offset() == "2021-11-08T01:30:00-05:00"
+    assert ds[4u64].to_rfc3339_offset() == "2021-11-09T01:30:00-05:00"
+}
+
+test "dst: Europe/Paris spring-forward (rrule-rs daylight_savings_2) and Southern Hemisphere Australia/Sydney" {
+    let paris: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=Europe/Paris:20210214T093000\nRRULE:FREQ=WEEKLY;UNTIL=20210508T083000Z;INTERVAL=2;BYDAY=MO;WKST=MO"
+    )?
+    let pd: Vec<DateTime> = paris.all(100u64).dates
+    assert pd.len() == 6u64
+    assert pd[0u64].to_rfc3339_offset() == "2021-02-22T09:30:00+01:00"
+    assert pd[2u64].to_rfc3339_offset() == "2021-03-22T09:30:00+01:00"
+    assert pd[3u64].to_rfc3339_offset() == "2021-04-05T09:30:00+02:00"
+    assert pd[5u64].to_rfc3339_offset() == "2021-05-03T09:30:00+02:00"
+
+    // Australia/Sydney: DST ends 1st Sunday of April (2024-04-07: +11:00 -> +10:00)
+    let syd: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=Australia/Sydney:20240406T090000\nRRULE:FREQ=DAILY;COUNT=3"
+    )?
+    let sd: Vec<DateTime> = syd.all_unchecked()
+    assert sd[0u64].to_rfc3339_offset() == "2024-04-06T09:00:00+11:00"
+    assert sd[1u64].to_rfc3339_offset() == "2024-04-07T09:00:00+10:00"
+    assert sd[2u64].to_rfc3339_offset() == "2024-04-08T09:00:00+10:00"
+}
+
+test "timezones: fixed offset, America/Sao_Paulo, Asia/Kolkata, POSIX, and TZif v2 binary" {
+    // Fixed offset +05:30 via TZID and via Tz.fixed
+    let ist: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=Asia/Kolkata:20240101T143000\nRRULE:FREQ=DAILY;COUNT=2"
+    )?
+    assert ist.all_unchecked()[0u64].to_rfc3339_offset() == "2024-01-01T14:30:00+05:30"
+
+    let sp: RRuleSet = RRuleSet.parse(
+        "DTSTART;TZID=America/Sao_Paulo:20240101T100000\nRRULE:FREQ=DAILY;COUNT=2"
+    )?
+    assert sp.all_unchecked()[0u64].to_rfc3339_offset() == "2024-01-01T10:00:00-03:00"
+
+    // Custom fixed offset
+    let fixed_tz: Tz = Tz.fixed(-10800i32)
+    let dt_f: DateTime = DateTime.from_ymd_hms(fixed_tz, 2024i32, 6u8, 1u8, 12u8, 0u8, 0u8)?
+    assert dt_f.to_rfc3339_offset() == "2024-06-01T12:00:00-03:00"
+
+    // Custom POSIX TZ
+    let posix_tz: Tz = Tz.from_posix("Custom/Test", "CST6CDT,M3.2.0/2,M11.1.0/2")?
+    let dt_p: DateTime = DateTime.from_ymd_hms(posix_tz, 2024i32, 3u8, 9u8, 10u8, 0u8, 0u8)?
+    let p_dates: Vec<DateTime> = RRule.new(.Daily).with_count(3u32).validate(dt_p)?.all_unchecked()
+    assert p_dates[0u64].to_rfc3339_offset() == "2024-03-09T10:00:00-06:00"
+    assert p_dates[1u64].to_rfc3339_offset() == "2024-03-10T10:00:00-05:00"
+
+    // Synthetic minimal valid TZif v2 binary with footer `EST5EDT,M3.2.0,M11.1.0`
+    let b = std.bytes.Bytes.new()
+    // v1 header (44 bytes): magic "TZif", ver '2', 15 reserved, counts: isut=0, isstd=0, leap=0, time=0, type=1, char=4
+    b.push_str("TZif2")
+    for _ in 0u64..15u64 { b.push_byte(0u8) }
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    b.push_u32_be(4u32)
+    // v1 body: 1 ttinfo (-18000s, isdst=0, idx=0) + "EST\0"
+    b.push_u32_be((-18000i32).to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("EST")
+    b.push_byte(0u8)
+    // v2 header (44 bytes)
+    b.push_str("TZif2")
+    for _ in 0u64..15u64 { b.push_byte(0u8) }
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(0u32)
+    b.push_u32_be(1u32)
+    b.push_u32_be(4u32)
+    // v2 body
+    b.push_u32_be((-18000i32).to_u32())
+    b.push_byte(0u8)
+    b.push_byte(0u8)
+    b.push_str("EST")
+    b.push_byte(0u8)
+    // POSIX footer
+    b.push_str("\nEST5EDT,M3.2.0,M11.1.0\n")
+
+    let tzif_tz: Tz = Tz.from_tzif("Test/TZif", b.view_of())?
+    let dt_t: DateTime = DateTime.from_ymd_hms(tzif_tz, 2024i32, 3u8, 9u8, 9u8, 0u8, 0u8)?
+    let t_dates: Vec<DateTime> = RRule.new(.Daily).with_count(3u32).validate(dt_t)?.all_unchecked()
+    assert t_dates[0u64].to_rfc3339_offset() == "2024-03-09T09:00:00-05:00"
+    assert t_dates[1u64].to_rfc3339_offset() == "2024-03-10T09:00:00-04:00"
+}
+
+test "regressions: rrule-rs issues #34, #49, #61 (1893 Berlin), #97, #111" {
+    // issue #61: Europe/Berlin in 1893
+    let r61: RRuleSet = RRuleSet.parse("DTSTART;TZID=Europe/Berlin:18930401T010000\nRRULE:FREQ=DAILY")?
+    assert r61.all(10u64).dates.len() == 10u64
+
+    // issue #49: floating DTSTART + EXDATE + floating UNTIL stays non-UTC
+    let r49: RRuleSet = RRuleSet.parse(
+        "DTSTART:20211214T091500\nEXDATE:20211228T091500,20220104T091500\nRRULE:FREQ=WEEKLY;UNTIL=20220906T091500;INTERVAL=1;BYDAY=TU;WKST=MO"
+    )?
+    let d49: Vec<DateTime> = r49.all(5u64).dates
+    assert d49.len() == 5u64
+    assert d49[0u64].tz.is_floating()
+    assert d49[0u64].to_rfc3339() == "2021-12-14T09:15:00"
+    assert d49[1u64].to_rfc3339() == "2021-12-21T09:15:00"
+    // Dec 28 and Jan 4 excluded -> next is Jan 11
+    assert d49[2u64].to_rfc3339() == "2022-01-11T09:15:00"
+
+    // issue #97: frequency capitalized in to_string
+    let r97: RRule = RRule.new(.Yearly).with_by_month([12u8]).with_by_month_day([24i8, 25i8, 26i8])
+    assert r97.to_string() == "FREQ=YEARLY;BYMONTH=12;BYMONTHDAY=24,25,26"
+
+    // issue #111: WKST=SU preserved in to_string
+    let r111: RRule = RRule.parse("RRULE:FREQ=WEEKLY;INTERVAL=1;BYDAY=TU;WKST=SU")?
+    assert r111.to_string().contains("WKST=SU")
+}
+
+test "date-only DTSTART with date-only UNTIL and set_from_string" {
+    let set: RRuleSet = RRuleSet.parse(
+        "DTSTART;VALUE=DATE;TZID=UTC:19970101\nRRULE:FREQ=DAILY;UNTIL=19970105"
+    )?
+    let ds: Vec<DateTime> = set.all(20u64).dates
+    assert ds.len() == 5u64
+    assert ds[0u64].to_rfc3339() == "1997-01-01T00:00:00Z"
+    assert ds[4u64].to_rfc3339() == "1997-01-05T00:00:00Z"
+
+    // Extending an existing RRuleSet via set_from_string
+    let base: RRuleSet = RRuleSet.new(DateTime.utc(2024i32, 1u8, 1u8, 8u8, 0u8, 0u8)?)
+    let extended: RRuleSet = base.set_from_string(
+        "RRULE:FREQ=DAILY;COUNT=4\nEXDATE:20240102T080000Z\nRDATE:20240110T080000Z"
+    )?
+    let ed: Vec<DateTime> = extended.all(20u64).dates
+    assert ed.len() == 4u64
+    assert ed[0u64].day == 1u8
+    assert ed[1u64].day == 3u8
+    assert ed[2u64].day == 4u8
+    assert ed[3u64].day == 10u8
+}
+
+test "all(limit) truncation flag, between_limited, parse_rfc3339, and with_timezone" {
+    let set: RRuleSet = RRuleSet.parse("DTSTART:20240101T090000Z\nRRULE:FREQ=DAILY;COUNT=3")?
+    let r0: RRuleResult = set.all(0u64)
+    assert r0.dates.len() == 0u64
+    assert r0.limited
+    let r2: RRuleResult = set.all(2u64)
+    assert r2.dates.len() == 2u64
+    assert r2.limited
+    let r3: RRuleResult = set.all(3u64)
+    assert r3.dates.len() == 3u64
+    assert !r3.limited
+
+    let a: DateTime = DateTime.parse_rfc3339("2024-01-01T09:00:00Z")?
+    let b: DateTime = DateTime.parse_rfc3339("2024-01-03T09:00:00+00:00")?
+    let bl: RRuleResult = set.between_limited(a, b, true, 2u64)
+    assert bl.dates.len() == 2u64
+    assert bl.limited
+
+    let ny: Tz = Tz.from_iana("America/New_York")?
+    let ny_dt: DateTime = a.with_timezone(ny)
+    assert ny_dt.to_rfc3339_offset() == "2024-01-01T04:00:00-05:00"
+    assert ny_dt == a
+}

@@ -1,0 +1,15 @@
+/// `rrule`: pure-Blood iCalendar RFC 5545 recurrence rule engine (`RRULE`, `EXRULE`, `RDATE`,
+/// `EXDATE`, `RRuleSet`), ported from `rrule-rs/rrule` (Apache-2.0).
+///
+/// Top-level convenience entrypoints; all types live directly in `namespace rrule`.
+namespace rrule
+
+/// Parses a single RFC 5545 `RRULE` string (`"RRULE:FREQ=..."` or `"FREQ=..."`).
+pub fn parse_rule(s: str) -> RRule fails { RRuleError } {
+    RRule.parse(s)?
+}
+
+/// Parses a multi-line RFC 5545 recurrence set (`DTSTART`, `RRULE`, `EXRULE`, `RDATE`, `EXDATE`).
+pub fn parse_set(s: str) -> RRuleSet fails { RRuleError } {
+    RRuleSet.parse(s)?
+}

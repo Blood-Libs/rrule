@@ -1,0 +1,971 @@
+/// RFC 5545 recurrence generator: `YearInfo`, `MonthInfo`, `CounterDate`, `RRuleIter`, `RRuleResult`.
+namespace rrule
+
+/// Default safety cap on empty-candidate loop iterations when `limited = true`.
+pub const MAX_ITER_LOOP: u64 = 100_000u64
+
+priv const MONTH_RANGE_365: [u16; 13] = [0u16, 31u16, 59u16, 90u16, 120u16, 151u16, 181u16, 212u16, 243u16, 273u16, 304u16, 334u16, 365u16]
+priv const MONTH_RANGE_366: [u16; 13] = [0u16, 31u16, 60u16, 91u16, 121u16, 152u16, 182u16, 213u16, 244u16, 274u16, 305u16, 335u16, 366u16]
+
+/// Result of bounded recurrence expansion (`all(limit)`).
+@derive(Eq, Show)
+pub struct RRuleResult {
+    /// Generated occurrences in strictly ascending chronological order.
+    pub dates: Vec<DateTime>
+    /// `true` if output was truncated by `limit` or hit the safety iteration ceiling.
+    pub limited: bool
+}
+
+/// Precomputed per-year day masks (length `year_len + 7` for cross-year weekly windows).
+priv struct YearInfo {
+    priv year: i32
+    priv year_len: u16
+    priv next_year_len: u16
+    priv year_ordinal: i64
+    priv is_leap: bool
+    priv month_mask: Vec<u8>
+    priv month_day_mask: Vec<i8>
+    priv neg_month_day_mask: Vec<i8>
+    priv weekday_mask: Vec<u8>
+    priv week_no_mask: Option<Vec<u8>>
+    priv easter_day0: Option<i32>
+}
+
+priv fn month_range_at(is_leap: bool, idx: u64) -> u16 {
+    if is_leap { MONTH_RANGE_366[idx] } else { MONTH_RANGE_365[idx] }
+}
+
+/// Gauss/Meeus Gregorian Easter algorithm returning 0-based ordinal day of `year` + `offset`.
+priv fn compute_easter_day0(year: i32, offset: i16) -> i32 {
+    let a: i32 = year % 19i32
+    let b: i32 = year / 100i32
+    let c: i32 = year % 100i32
+    let d: i32 = b / 4i32
+    let e: i32 = b % 4i32
+    let f: i32 = (b + 8i32) / 25i32
+    let g: i32 = (b - f + 1i32) / 3i32
+    let h: i32 = (19i32 * a + b - d - g + 15i32) % 30i32
+    let i: i32 = c / 4i32
+    let k: i32 = c % 4i32
+    let l: i32 = (32i32 + 2i32 * e + 2i32 * i - h - k) % 7i32
+    let m: i32 = (a + 11i32 * h + 22i32 * l) / 451i32
+    let month: u64 = ((h + l - 7i32 * m + 114i32) / 31i32).to_u64()
+    let day: i32 = ((h + l - 7i32 * m + 114i32) % 31i32) + 1i32 + offset.to_i32()
+    let start_ord: i32 = month_range_at(is_leap_year(year), month - 1u64).to_i32()
+    start_ord + day - 1i32
+}
+
+priv fn build_year_info(year: i32, rule: FinalizedRule) -> YearInfo {
+    let leap: bool = is_leap_year(year)
+    let ylen: u16 = if leap { 366u16 } else { 365u16 }
+    let next_ylen: u16 = year_len(year + 1i32)
+    let yord: i64 = days_from_ymd(year, 1u8, 1u8)
+    let ystart_wd: u8 = weekday_from_ymd(year, 1u8, 1u8).num_days_from_monday()
+    let total_len: u64 = ylen.to_u64() + 7u64
+
+    let month_mask: Vec<u8> = Vec.with_capacity<u8>(total_len)
+    let month_day_mask: Vec<i8> = Vec.with_capacity<i8>(total_len)
+    let neg_month_day_mask: Vec<i8> = Vec.with_capacity<i8>(total_len)
+
+    for mo in 1u8..=12u8 {
+        let dim: u8 = days_in_month(year, mo)
+        for d in 1u8..=dim {
+            month_mask.push(mo)
+            month_day_mask.push(d.to_i8())
+            neg_month_day_mask.push((d.to_i16() - dim.to_i16() - 1i16).to_i8())
+        }
+    }
+    // 7 trailing days into next year's January (Jan has 31 days)
+    for d in 1u8..=7u8 {
+        month_mask.push(1u8)
+        month_day_mask.push(d.to_i8())
+        neg_month_day_mask.push((d.to_i16() - 32i16).to_i8())
+    }
+
+    // `total_len + 1` so `weekday_mask[j + 1]` is always valid inside `BYWEEKNO`
+    let weekday_mask: Vec<u8> = Vec.with_capacity<u8>(total_len + 1u64)
+    for d in 0u64..=total_len {
+        let wd: u8 = ((ystart_wd.to_u64() + d) % 7u64).to_u8()
+        weekday_mask.push(wd)
+    }
+
+    let week_no_mask: Option<Vec<u8>> = if rule.by_week_no.len() == 0u64 {
+        .None
+    } else {
+        .Some(build_week_no_mask(year, ylen, ystart_wd, weekday_mask, rule.week_start, rule.by_week_no))
+    }
+
+    let easter_day0: Option<i32> = match rule.by_easter {
+        .Some(off) => .Some(compute_easter_day0(year, off)),
+        .None => .None,
+    }
+
+    YearInfo {
+        year,
+        year_len: ylen,
+        next_year_len: next_ylen,
+        year_ordinal: yord,
+        is_leap: leap,
+        month_mask,
+        month_day_mask,
+        neg_month_day_mask,
+        weekday_mask,
+        week_no_mask,
+        easter_day0,
+    }
+}
+
+priv fn build_week_no_mask(
+    year: i32,
+    ylen: u16,
+    ystart_wd: u8,
+    weekday_mask: Vec<u8>,
+    week_start: Weekday,
+    by_week_no: Vec<i8>,
+) -> Vec<u8> {
+    let mask: Vec<u8> = Vec.filled<u8>(ylen.to_u64() + 7u64, 0u8)
+    let wkst: i64 = week_start.num_days_from_monday().to_i64()
+    let wkst_u8: u8 = week_start.num_days_from_monday()
+    let ystart_i: i64 = ystart_wd.to_i64()
+    let ylen_i: i64 = ylen.to_i64()
+
+    let first_ws: i64 = pymod_i64(7i64 - ystart_i + wkst, 7i64)
+    let no1_ws: i64 = first_ws
+    let year_len_ext: i64 = if no1_ws >= 4i64 {
+        no1_ws = 0i64
+        ylen_i + pymod_i64(ystart_i - wkst, 7i64)
+    } else {
+        ylen_i - no1_ws
+    }
+    let num_weeks: i64 = (year_len_ext / 7i64) + ((year_len_ext % 7i64) / 4i64)
+
+    for k in 0u64..by_week_no.len() {
+        let wn: i64 = by_week_no[k].to_i64()
+        if wn < 0i64 {
+            wn += num_weeks + 1i64
+        }
+        if wn <= 0i64 || wn > num_weeks {
+            continue
+        }
+        let start_idx: i64 = if wn > 1i64 {
+            let idx: i64 = no1_ws + (wn - 1i64) * 7i64
+            if no1_ws != first_ws {
+                idx -= 7i64 - first_ws
+            }
+            idx
+        } else {
+            no1_ws
+        }
+        let si: u64 = start_idx.to_u64()
+        for step in 0u64..7u64 {
+            let j: u64 = si + step
+            if j < mask.len() {
+                mask[j] = 1u8
+            }
+            if j + 1u64 < weekday_mask.len() && weekday_mask[j + 1u64] == wkst_u8 {
+                break
+            }
+        }
+    }
+
+    // Week 1 of next year starting in late December of this year
+    if by_week_no.contains(1i8) {
+        let idx: i64 = no1_ws + num_weeks * 7i64
+        if no1_ws != first_ws {
+            idx -= 7i64 - first_ws
+        }
+        if idx >= 0i64 && idx < ylen_i {
+            let si: u64 = idx.to_u64()
+            for step in 0u64..7u64 {
+                let j: u64 = si + step
+                if j < mask.len() {
+                    mask[j] = 1u8
+                }
+                if j + 1u64 < weekday_mask.len() && weekday_mask[j + 1u64] == wkst_u8 {
+                    break
+                }
+            }
+        }
+    }
+
+    // Last week of previous year spilling into early January of this year
+    if no1_ws > 0i64 {
+        let matches_prev_last: bool = if by_week_no.contains(-1i8) {
+            true
+        } else {
+            let prev_ylen: i64 = year_len(year - 1i32).to_i64()
+            let prev_wd: i64 = weekday_from_ymd(year - 1i32, 1u8, 1u8).num_days_from_monday().to_i64()
+            let prev_no1: i64 = pymod_i64(7i64 - prev_wd + wkst, 7i64)
+            let prev_ext: i64 = if prev_no1 >= 4i64 {
+                prev_ylen + pymod_i64(prev_wd - wkst, 7i64)
+            } else {
+                prev_ylen - prev_no1
+            }
+            let prev_num_weeks: i8 = ((prev_ext / 7i64) + ((prev_ext % 7i64) / 4i64)).to_i8()
+            by_week_no.contains(prev_num_weeks)
+        }
+        if matches_prev_last {
+            for j in 0u64..no1_ws.to_u64() {
+                mask[j] = 1u8
+            }
+        }
+    }
+
+    mask
+}
+
+/// Precomputed mask for ordinal `BYDAY` items (`2MO`, `-1FR`, `20MO`, etc.) in a given year/month.
+priv struct MonthInfo {
+    priv year: i32
+    priv month: u8
+    priv nth_weekday_mask: Vec<u8>
+}
+
+priv fn build_month_info(yi: YearInfo, month: u8, rule: FinalizedRule) -> MonthInfo {
+    let ranges: Vec<(u64, u64)> = []
+    if rule.freq == .Yearly {
+        if rule.by_month.len() == 0u64 {
+            ranges.push((0u64, yi.year_len.to_u64() - 1u64))
+        } else {
+            for i in 0u64..rule.by_month.len() {
+                let m: u64 = rule.by_month[i].to_u64()
+                let first: u64 = month_range_at(yi.is_leap, m - 1u64).to_u64()
+                let last: u64 = month_range_at(yi.is_leap, m).to_u64() - 1u64
+                ranges.push((first, last))
+            }
+        }
+    } else if rule.freq == .Monthly {
+        let m: u64 = month.to_u64()
+        let first: u64 = month_range_at(yi.is_leap, m - 1u64).to_u64()
+        let last: u64 = month_range_at(yi.is_leap, m).to_u64() - 1u64
+        ranges.push((first, last))
+    }
+
+    let mask: Vec<u8> = if ranges.len() == 0u64 {
+        []
+    } else {
+        Vec.filled<u8>(yi.year_len.to_u64(), 0u8)
+    }
+
+    for r_idx in 0u64..ranges.len() {
+        let (first, last) = ranges[r_idx]
+        for w_idx in 0u64..rule.by_weekday.len() {
+            if rule.by_weekday[w_idx] is .Nth(num, wd) {
+                let target_wd: i64 = wd.num_days_from_monday().to_i64()
+                if num < 0i16 {
+                    let back: u64 = (-(num.to_i64()) - 1i64).to_u64() * 7u64
+                    if last < back { continue }
+                    let anchor: u64 = last - back
+                    if anchor >= yi.weekday_mask.len() { continue }
+                    let anchor_wd: i64 = yi.weekday_mask[anchor].to_i64()
+                    let delta: u64 = pymod_i64(anchor_wd - target_wd, 7i64).to_u64()
+                    if anchor < delta { continue }
+                    let day: u64 = anchor - delta
+                    if day >= first && day <= last && day < mask.len() {
+                        mask[day] = 1u8
+                    }
+                } else if num > 0i16 {
+                    let fwd: u64 = (num.to_i64() - 1i64).to_u64() * 7u64
+                    let anchor: u64 = first + fwd
+                    if anchor > last || anchor >= yi.weekday_mask.len() { continue }
+                    let anchor_wd: i64 = yi.weekday_mask[anchor].to_i64()
+                    let delta: u64 = pymod_i64(7i64 - anchor_wd + target_wd, 7i64).to_u64()
+                    let day: u64 = anchor + delta
+                    if day >= first && day <= last && day < mask.len() {
+                        mask[day] = 1u8
+                    }
+                }
+            }
+        }
+    }
+
+    MonthInfo { year: yi.year, month, nth_weekday_mask: mask }
+}
+
+/// Internal iteration cursor over civil calendar periods.
+@derive(Copy, Eq)
+priv struct CounterDate {
+    priv year: i32
+    priv month: u8
+    priv day: u8
+    priv hour: u8
+    priv minute: u8
+    priv second: u8
+}
+
+priv fn counter_increment(mut c: CounterDate, rule: FinalizedRule, increment_day: bool) -> bool {
+    match rule.freq {
+        .Yearly => {
+            let ny: i64 = c.year.to_i64() + rule.interval.to_i64()
+            if ny < MIN_YEAR.to_i64() || ny > MAX_YEAR.to_i64() { return false }
+            c.year = ny.to_i32()
+            true
+        }
+        .Monthly => {
+            let total_m: i64 = c.year.to_i64() * 12i64 + (c.month.to_i64() - 1i64) + rule.interval.to_i64()
+            let ny: i64 = std.i64.div_floor(total_m, 12i64)
+            if ny < MIN_YEAR.to_i64() || ny > MAX_YEAR.to_i64() { return false }
+            let nm: i64 = total_m - ny * 12i64 + 1i64
+            c.year = ny.to_i32()
+            c.month = nm.to_u8()
+            true
+        }
+        .Weekly => {
+            let cur_days: i64 = days_from_ymd(c.year, c.month, c.day)
+            let cur_wd: i64 = weekday_from_ymd(c.year, c.month, c.day).num_days_from_monday().to_i64()
+            let wkst: i64 = rule.week_start.num_days_from_monday().to_i64()
+            let iv: i64 = rule.interval.to_i64()
+            let delta: i64 = if wkst > cur_wd {
+                iv * 7i64 - (cur_wd + 7i64 - wkst)
+            } else {
+                iv * 7i64 - (cur_wd - wkst)
+            }
+            let (ny, nm, nd) = ymd_from_days(cur_days + delta)
+            if ny < MIN_YEAR || ny > MAX_YEAR { return false }
+            c.year = ny
+            c.month = nm
+            c.day = nd
+            true
+        }
+        .Daily => {
+            let next_days: i64 = days_from_ymd(c.year, c.month, c.day) + rule.interval.to_i64()
+            let (ny, nm, nd) = ymd_from_days(next_days)
+            if ny < MIN_YEAR || ny > MAX_YEAR { return false }
+            c.year = ny
+            c.month = nm
+            c.day = nd
+            true
+        }
+        .Hourly => counter_increment_hourly(mut c, rule.interval.to_i64(), rule.by_hour, increment_day),
+        .Minutely => counter_increment_minutely(mut c, rule.interval.to_i64(), rule.by_hour, rule.by_minute, increment_day),
+        .Secondly => counter_increment_secondly(mut c, rule.interval.to_i64(), rule.by_hour, rule.by_minute, rule.by_second, increment_day),
+    }
+}
+
+priv fn counter_increment_hourly(mut c: CounterDate, step: i64, by_hour: Vec<u8>, increment_day: bool) -> bool {
+    let days: i64 = days_from_ymd(c.year, c.month, c.day)
+    let cur: i64 = c.hour.to_i64()
+    if increment_day {
+        let rem: i64 = 24i64 - cur
+        let jumps: i64 = (rem + step - 1i64) / step
+        let total: i64 = cur + jumps * step
+        days += total / 24i64
+        cur = total % 24i64
+    } else {
+        let total: i64 = cur + step
+        days += total / 24i64
+        cur = total % 24i64
+    }
+    if by_hour.len() > 0u64 {
+        let start_mod: i64 = cur
+        while !by_hour.contains(cur.to_u8()) {
+            let total: i64 = cur + step
+            days += total / 24i64
+            cur = total % 24i64
+            if cur == start_mod {
+                return false
+            }
+        }
+    }
+    let (ny, nm, nd) = ymd_from_days(days)
+    if ny < MIN_YEAR || ny > MAX_YEAR { return false }
+    c.year = ny
+    c.month = nm
+    c.day = nd
+    c.hour = cur.to_u8()
+    true
+}
+
+priv fn counter_increment_minutely(
+    mut c: CounterDate,
+    step: i64,
+    by_hour: Vec<u8>,
+    by_minute: Vec<u8>,
+    increment_day: bool,
+) -> bool {
+    let days: i64 = days_from_ymd(c.year, c.month, c.day)
+    let cur: i64 = c.hour.to_i64() * 60i64 + c.minute.to_i64()
+    if increment_day {
+        let rem: i64 = 1440i64 - cur
+        let jumps: i64 = (rem + step - 1i64) / step
+        let total: i64 = cur + jumps * step
+        days += total / 1440i64
+        cur = total % 1440i64
+    } else {
+        let total: i64 = cur + step
+        days += total / 1440i64
+        cur = total % 1440i64
+    }
+    if by_hour.len() > 0u64 || by_minute.len() > 0u64 {
+        let start_mod: i64 = cur
+        while true {
+            let h: u8 = (cur / 60i64).to_u8()
+            let m: u8 = (cur % 60i64).to_u8()
+            let h_ok: bool = by_hour.len() == 0u64 || by_hour.contains(h)
+            let m_ok: bool = by_minute.len() == 0u64 || by_minute.contains(m)
+            if h_ok && m_ok { break }
+            let total: i64 = cur + step
+            days += total / 1440i64
+            cur = total % 1440i64
+            if cur == start_mod {
+                return false
+            }
+        }
+    }
+    let (ny, nm, nd) = ymd_from_days(days)
+    if ny < MIN_YEAR || ny > MAX_YEAR { return false }
+    c.year = ny
+    c.month = nm
+    c.day = nd
+    c.hour = (cur / 60i64).to_u8()
+    c.minute = (cur % 60i64).to_u8()
+    true
+}
+
+priv fn counter_increment_secondly(
+    mut c: CounterDate,
+    step: i64,
+    by_hour: Vec<u8>,
+    by_minute: Vec<u8>,
+    by_second: Vec<u8>,
+    increment_day: bool,
+) -> bool {
+    let days: i64 = days_from_ymd(c.year, c.month, c.day)
+    let cur: i64 = c.hour.to_i64() * 3600i64 + c.minute.to_i64() * 60i64 + c.second.to_i64()
+    if increment_day {
+        let rem: i64 = SECS_PER_DAY - cur
+        let jumps: i64 = (rem + step - 1i64) / step
+        let total: i64 = cur + jumps * step
+        days += total / SECS_PER_DAY
+        cur = total % SECS_PER_DAY
+    } else {
+        let total: i64 = cur + step
+        days += total / SECS_PER_DAY
+        cur = total % SECS_PER_DAY
+    }
+    if by_hour.len() > 0u64 || by_minute.len() > 0u64 || by_second.len() > 0u64 {
+        let start_mod: i64 = cur
+        while true {
+            let h: u8 = (cur / 3600i64).to_u8()
+            let m: u8 = ((cur % 3600i64) / 60i64).to_u8()
+            let s: u8 = (cur % 60i64).to_u8()
+            let h_ok: bool = by_hour.len() == 0u64 || by_hour.contains(h)
+            let m_ok: bool = by_minute.len() == 0u64 || by_minute.contains(m)
+            let s_ok: bool = by_second.len() == 0u64 || by_second.contains(s)
+            if h_ok && m_ok && s_ok { break }
+            let total: i64 = cur + step
+            days += total / SECS_PER_DAY
+            cur = total % SECS_PER_DAY
+            if cur == start_mod {
+                return false
+            }
+        }
+    }
+    let (ny, nm, nd) = ymd_from_days(days)
+    if ny < MIN_YEAR || ny > MAX_YEAR { return false }
+    c.year = ny
+    c.month = nm
+    c.day = nd
+    c.hour = (cur / 3600i64).to_u8()
+    c.minute = ((cur % 3600i64) / 60i64).to_u8()
+    c.second = (cur % 60i64).to_u8()
+    true
+}
+
+priv fn rule_has_nth_weekday(rule: FinalizedRule) -> bool {
+    for i in 0u64..rule.by_weekday.len() {
+        if rule.by_weekday[i] is .Nth(_, _) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_day_filtered(yi: YearInfo, mi: Option<MonthInfo>, rule: FinalizedRule, day: u64) -> bool {
+    // 1. BYMONTH
+    if rule.by_month.len() > 0u64 {
+        if !rule.by_month.contains(yi.month_mask[day]) {
+            return true
+        }
+    }
+
+    // 2. BYWEEKNO
+    if rule.by_week_no.len() > 0u64 {
+        if yi.week_no_mask is .Some(wn_mask) {
+            if wn_mask[day] == 0u8 {
+                return true
+            }
+        }
+    }
+
+    // 3. BYDAY (RFC 5545 union of plain `Every` and ordinal `Nth` items!)
+    if rule.by_weekday.len() > 0u64 {
+        let cur_wd: u8 = yi.weekday_mask[day]
+        let matched: bool = for i in 0u64..rule.by_weekday.len() {
+            if rule.by_weekday[i] is .Every(w) {
+                if w.num_days_from_monday() == cur_wd {
+                    break true
+                }
+            }
+        } else {
+            false
+        }
+        let matched_all: bool = if matched {
+            true
+        } else if mi is .Some(m_info) {
+            day < m_info.nth_weekday_mask.len() && m_info.nth_weekday_mask[day] == 1u8
+        } else {
+            false
+        }
+        if !matched_all {
+            return true
+        }
+    }
+
+    // 4. BYEASTER
+    if rule.by_easter is .Some(_) {
+        match yi.easter_day0 {
+            .Some(ed) => {
+                if day.to_i32() != ed {
+                    return true
+                }
+            }
+            .None => return true,
+        }
+    }
+
+    // 5. BYMONTHDAY (positive and negative)
+    if rule.by_month_day.len() > 0u64 || rule.by_n_month_day.len() > 0u64 {
+        let md: i8 = yi.month_day_mask[day]
+        let nmd: i8 = yi.neg_month_day_mask[day]
+        if !rule.by_month_day.contains(md) && !rule.by_n_month_day.contains(nmd) {
+            return true
+        }
+    }
+
+    // 6. BYYEARDAY
+    if rule.by_year_day.len() > 0u64 {
+        let d_i16: i16 = day.to_i16()
+        let ylen: i16 = yi.year_len.to_i16()
+        let next_ylen: i16 = yi.next_year_len.to_i16()
+        let matched_yd: bool = if d_i16 < ylen {
+            rule.by_year_day.contains(d_i16 + 1i16) || rule.by_year_day.contains(d_i16 - ylen)
+        } else {
+            rule.by_year_day.contains(d_i16 + 1i16 - ylen) || rule.by_year_day.contains(d_i16 - next_ylen - ylen)
+        }
+        if !matched_yd {
+            return true
+        }
+    }
+
+    false
+}
+
+priv fn compute_dayset(yi: YearInfo, mi: Option<MonthInfo>, rule: FinalizedRule, c: CounterDate) -> Vec<u64> {
+    let raw: Vec<u64> = match rule.freq {
+        .Yearly => {
+            let out: Vec<u64> = Vec.with_capacity<u64>(yi.year_len.to_u64())
+            for d in 0u64..yi.year_len.to_u64() { out.push(d) }
+            out
+        }
+        .Monthly => {
+            let m: u64 = c.month.to_u64()
+            let start: u64 = month_range_at(yi.is_leap, m - 1u64).to_u64()
+            let end: u64 = month_range_at(yi.is_leap, m).to_u64()
+            let out: Vec<u64> = Vec.with_capacity<u64>(end - start)
+            for d in start..end { out.push(d) }
+            out
+        }
+        .Weekly => {
+            let set_len: u64 = yi.year_len.to_u64() + 7u64
+            let jan1: i64 = yi.year_ordinal
+            let cur_ord: u64 = (days_from_ymd(c.year, c.month, c.day) - jan1).to_u64()
+            let wkst_u8: u8 = rule.week_start.num_days_from_monday()
+            let out: Vec<u64> = []
+            let d: u64 = cur_ord
+            for _step in 0u64..7u64 {
+                if d >= set_len { break }
+                out.push(d)
+                d += 1u64
+                if d < yi.weekday_mask.len() && yi.weekday_mask[d] == wkst_u8 {
+                    break
+                }
+            }
+            out
+        }
+        _ => {
+            let cur_ord: u64 = (days_from_ymd(c.year, c.month, c.day) - yi.year_ordinal).to_u64()
+            [cur_ord]
+        }
+    }
+
+    let filtered: Vec<u64> = []
+    for i in 0u64..raw.len() {
+        let d: u64 = raw[i]
+        if !is_day_filtered(yi, mi, rule, d) {
+            filtered.push(d)
+        }
+    }
+    filtered
+}
+
+priv fn build_timeset_unchecked(rule: FinalizedRule, hour: u8, minute: u8, second: u8) -> Vec<TimeOfDay> {
+    match rule.freq {
+        .Hourly => {
+            let out: Vec<TimeOfDay> = []
+            for mi in 0u64..rule.by_minute.len() {
+                for si in 0u64..rule.by_second.len() {
+                    out.push(TimeOfDay { hour, minute: rule.by_minute[mi], second: rule.by_second[si] })
+                }
+            }
+            out
+        }
+        .Minutely => {
+            let out: Vec<TimeOfDay> = []
+            for si in 0u64..rule.by_second.len() {
+                out.push(TimeOfDay { hour, minute, second: rule.by_second[si] })
+            }
+            out
+        }
+        .Secondly => [TimeOfDay { hour, minute, second }],
+        _ => {
+            let out: Vec<TimeOfDay> = []
+            for hi in 0u64..rule.by_hour.len() {
+                for mi in 0u64..rule.by_minute.len() {
+                    for si in 0u64..rule.by_second.len() {
+                        out.push(TimeOfDay { hour: rule.by_hour[hi], minute: rule.by_minute[mi], second: rule.by_second[si] })
+                    }
+                }
+            }
+            out
+        }
+    }
+}
+
+priv fn build_initial_timeset(rule: FinalizedRule, hour: u8, minute: u8, second: u8) -> Vec<TimeOfDay> {
+    if rule.freq is .Hourly | .Minutely | .Secondly {
+        let bad_h: bool = rule.by_hour.len() > 0u64 && !rule.by_hour.contains(hour)
+        let bad_m: bool = rule.freq >= .Minutely && rule.by_minute.len() > 0u64 && !rule.by_minute.contains(minute)
+        let bad_s: bool = rule.freq >= .Secondly && rule.by_second.len() > 0u64 && !rule.by_second.contains(second)
+        if bad_h || bad_m || bad_s {
+            return []
+        }
+    }
+    build_timeset_unchecked(rule, hour, minute, second)
+}
+
+priv fn build_pos_list(
+    by_set_pos: Vec<i32>,
+    dayset: Vec<u64>,
+    timeset: Vec<TimeOfDay>,
+    year_ordinal: i64,
+    tz: Tz,
+) -> Vec<DateTime> {
+    let out: Vec<DateTime> = []
+    let tlen: i64 = timeset.len().to_i64()
+    let dlen: i64 = dayset.len().to_i64()
+    if tlen == 0i64 || dlen == 0i64 {
+        return out
+    }
+    let total: i64 = dlen * tlen
+    for i in 0u64..by_set_pos.len() {
+        let pos: i64 = by_set_pos[i].to_i64()
+        let idx: i64 = if pos > 0i64 { pos - 1i64 } else { total + pos }
+        if idx < 0i64 || idx >= total {
+            continue
+        }
+        let day_idx: u64 = (idx / tlen).to_u64()
+        let time_idx: u64 = (idx % tlen).to_u64()
+        let ord: i64 = year_ordinal + dayset[day_idx].to_i64()
+        let (y, m, d) = ymd_from_days(ord)
+        let t: TimeOfDay = timeset[time_idx]
+        if DateTime.from_ymd_hms_lenient(tz, y, m, d, t.hour, t.minute, t.second) is .Some(dt) {
+            if !out.contains(dt) {
+                out.push(dt)
+            }
+        }
+    }
+    out.sort()
+    out
+}
+
+/// On-demand pull iterator over occurrences of a [[ValidatedRRule]].
+/// Implements [[std.Iter]] so it can be stepped with `.next()` or walked directly in `for dt in it`.
+pub struct RRuleIter {
+    priv counter: CounterDate
+    priv year_info: YearInfo
+    priv month_info: Option<MonthInfo>
+    priv has_nth_wd: bool
+    priv rule: FinalizedRule
+    priv timeset: Vec<TimeOfDay>
+    priv dt_start: DateTime
+    priv dt_start_ts: i64
+    priv until_ts: Option<i64>
+    priv buf: Vec<DateTime>
+    priv buf_pos: u64
+    priv finished: bool
+    priv remaining_count: Option<u32>
+    priv limited: bool
+    priv was_limited_flag: bool
+}
+
+/// Creates a new pull iterator for `vr`. When `limited` is `true`, empty-period scans cap at [[MAX_ITER_LOOP]].
+pub fn RRuleIter.new(vr: ValidatedRRule, limited: bool) -> RRuleIter {
+    let dt: DateTime = vr.dt_start.clone()
+    let rule: FinalizedRule = vr.effective.clone()
+    let yi: YearInfo = build_year_info(dt.year, rule)
+    let has_nth: bool = rule_has_nth_weekday(rule)
+    let mi: Option<MonthInfo> = if has_nth {
+        .Some(build_month_info(yi, dt.month, rule))
+    } else {
+        .None
+    }
+    let timeset: Vec<TimeOfDay> = build_initial_timeset(rule, dt.hour, dt.minute, dt.second)
+    let until_ts: Option<i64> = match rule.until {
+        .Some(u) => .Some(u.timestamp()),
+        .None => .None,
+    }
+    let start_ts: i64 = dt.timestamp()
+    let rem_count: Option<u32> = rule.count
+    let counter = CounterDate {
+        year: dt.year,
+        month: dt.month,
+        day: dt.day,
+        hour: dt.hour,
+        minute: dt.minute,
+        second: dt.second,
+    }
+    RRuleIter {
+        counter,
+        year_info: yi,
+        month_info: mi,
+        has_nth_wd: has_nth,
+        rule,
+        timeset,
+        dt_start: dt,
+        dt_start_ts: start_ts,
+        until_ts,
+        buf: [],
+        buf_pos: 0u64,
+        finished: false,
+        remaining_count: rem_count,
+        limited,
+        was_limited_flag: false,
+    }
+}
+
+/// Returns `true` if `it` stopped because it hit [[MAX_ITER_LOOP]].
+pub fn RRuleIter.was_limited(it: RRuleIter) -> bool {
+    it.was_limited_flag
+}
+
+priv fn iter_try_push(mut it: RRuleIter, move dt: DateTime) -> bool {
+    let ts: i64 = dt.timestamp()
+    if it.until_ts is .Some(uts) {
+        if ts > uts {
+            return true
+        }
+    }
+    if ts >= it.dt_start_ts {
+        it.buf.push(move dt)
+        if it.remaining_count is .Some(c) {
+            let next_c: u32 = c - 1u32
+            it.remaining_count = .Some(next_c)
+            if next_c == 0u32 {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn iter_refill(mut it: RRuleIter) -> bool {
+    if it.finished { return true }
+    if it.remaining_count is .Some(c) {
+        if c == 0u32 { return true }
+    }
+    if it.rule.interval == 0u16 { return true }
+
+    it.buf.clear()
+    it.buf_pos = 0u64
+    let loops: u64 = 0u64
+
+    while it.buf.len() == 0u64 {
+        if it.limited {
+            loops += 1u64
+            if loops >= MAX_ITER_LOOP {
+                it.finished = true
+                it.was_limited_flag = true
+                return true
+            }
+        }
+
+        let dayset: Vec<u64> = compute_dayset(it.year_info, it.month_info, it.rule, it.counter)
+
+        if it.rule.by_set_pos.len() == 0u64 {
+            for di in 0u64..dayset.len() {
+                let ord: i64 = it.year_info.year_ordinal + dayset[di].to_i64()
+                let (y, m, d) = ymd_from_days(ord)
+                for ti in 0u64..it.timeset.len() {
+                    let t: TimeOfDay = it.timeset[ti]
+                    if DateTime.from_ymd_hms_lenient(it.dt_start.tz, y, m, d, t.hour, t.minute, t.second) is .Some(dt) {
+                        if iter_try_push(mut it, move dt) {
+                            return true
+                        }
+                    }
+                }
+            }
+        } else {
+            let pos_list: Vec<DateTime> = build_pos_list(
+                it.rule.by_set_pos,
+                dayset,
+                it.timeset,
+                it.year_info.year_ordinal,
+                it.dt_start.tz,
+            )
+            for pi in 0u64..pos_list.len() {
+                if iter_try_push(mut it, pos_list[pi].clone()) {
+                    return true
+                }
+            }
+        }
+
+        let inc_day: bool = dayset.len() == 0u64
+        if !counter_increment(mut it.counter, it.rule, inc_day) {
+            it.finished = true
+            return true
+        }
+
+        if it.rule.freq is .Hourly | .Minutely | .Secondly {
+            it.timeset = build_timeset_unchecked(it.rule, it.counter.hour, it.counter.minute, it.counter.second)
+        }
+
+        // Rebuild YearInfo only when year actually changes; rebuild MonthInfo when year or month changes.
+        let year_changed: bool = it.year_info.year != it.counter.year
+        if year_changed {
+            it.year_info = build_year_info(it.counter.year, it.rule)
+        }
+        if it.has_nth_wd {
+            let need_mi: bool = match it.month_info {
+                .Some(mi) => mi.year != it.counter.year || mi.month != it.counter.month,
+                .None => true,
+            }
+            if need_mi {
+                it.month_info = .Some(build_month_info(it.year_info, it.counter.month, it.rule))
+            }
+        }
+    }
+
+    false
+}
+
+/// Pulls the next occurrence from `it`, or `.None` when exhausted.
+pub fn RRuleIter.next(mut it: RRuleIter) -> Option<DateTime> {
+    if it.buf_pos < it.buf.len() {
+        let item: DateTime = it.buf[it.buf_pos].clone()
+        it.buf_pos += 1u64
+        return .Some(item)
+    }
+    if it.finished {
+        return .None
+    }
+    it.finished = iter_refill(mut it)
+    if it.buf_pos < it.buf.len() {
+        let item: DateTime = it.buf[it.buf_pos].clone()
+        it.buf_pos += 1u64
+        return .Some(item)
+    }
+    it.finished = true
+    .None
+}
+
+impl std.Iter<DateTime> for RRuleIter {
+    fn next(mut s: Self) -> Option<DateTime> {
+        RRuleIter.next(mut s)
+    }
+}
+
+// ============================================================================
+// Direct query methods on `ValidatedRRule`
+// ============================================================================
+
+/// Returns an unbounded on-demand iterator over `vr`.
+pub fn ValidatedRRule.iter(vr: ValidatedRRule) -> RRuleIter {
+    RRuleIter.new(vr, false)
+}
+
+/// Returns a safety-limited on-demand iterator over `vr`.
+pub fn ValidatedRRule.iter_limited(vr: ValidatedRRule) -> RRuleIter {
+    RRuleIter.new(vr, true)
+}
+
+/// Collects up to `limit` occurrences of `vr`, indicating via `limited` whether more remain.
+pub fn ValidatedRRule.all(vr: ValidatedRRule, limit: u64) -> RRuleResult {
+    let it: RRuleIter = RRuleIter.new(vr, true)
+    let dates: Vec<DateTime> = []
+    while dates.len() < limit {
+        let .Some(dt) = it.next() else {
+            return RRuleResult { dates, limited: it.was_limited() }
+        }
+        dates.push(dt)
+    }
+    let has_more: bool = it.next() is .Some(_) || it.was_limited()
+    RRuleResult { dates, limited: has_more }
+}
+
+/// Collects all occurrences of `vr` without a result count cap (use only on finite rules).
+pub fn ValidatedRRule.all_unchecked(vr: ValidatedRRule) -> Vec<DateTime> {
+    let it: RRuleIter = RRuleIter.new(vr, false)
+    let dates: Vec<DateTime> = []
+    while it.next() is .Some(dt) {
+        dates.push(dt)
+    }
+    dates
+}
+
+/// Returns all occurrences between `after` and `before` (inclusive when `inclusive = true`).
+pub fn ValidatedRRule.between(vr: ValidatedRRule, after: DateTime, before: DateTime, inclusive: bool) -> Vec<DateTime> {
+    let after_ts: i64 = after.timestamp()
+    let before_ts: i64 = before.timestamp()
+    let it: RRuleIter = RRuleIter.new(vr, true)
+    let dates: Vec<DateTime> = []
+    while it.next() is .Some(dt) {
+        let ts: i64 = dt.timestamp()
+        if inclusive {
+            if ts > before_ts { break }
+            if ts >= after_ts { dates.push(dt) }
+        } else {
+            if ts >= before_ts { break }
+            if ts > after_ts { dates.push(dt) }
+        }
+    }
+    dates
+}
+
+/// Returns the first occurrence after `dt` (or `>= dt` when `inclusive = true`).
+pub fn ValidatedRRule.after(vr: ValidatedRRule, dt: DateTime, inclusive: bool) -> Option<DateTime> {
+    let target: i64 = dt.timestamp()
+    let it: RRuleIter = RRuleIter.new(vr, true)
+    while it.next() is .Some(cur) {
+        let ts: i64 = cur.timestamp()
+        if (inclusive && ts >= target) || (!inclusive && ts > target) {
+            return .Some(cur)
+        }
+    }
+    .None
+}
+
+/// Returns the last occurrence before `dt` (or `<= dt` when `inclusive = true`).
+pub fn ValidatedRRule.before(vr: ValidatedRRule, dt: DateTime, inclusive: bool) -> Option<DateTime> {
+    let target: i64 = dt.timestamp()
+    let it: RRuleIter = RRuleIter.new(vr, true)
+    let last: Option<DateTime> = .None
+    while it.next() is .Some(cur) {
+        let ts: i64 = cur.timestamp()
+        if (inclusive && ts > target) || (!inclusive && ts >= target) {
+            break
+        }
+        last = .Some(cur)
+    }
+    last
+}

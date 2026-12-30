@@ -1,0 +1,294 @@
+/// Core RFC 5545 recurrence primitives: `Frequency`, `Weekday`, `NWeekday`, `TimeOfDay`.
+namespace rrule
+
+/// Recurrence frequency (`FREQ` part in RFC 5545 §3.3.10).
+/// Ordered from coarsest (`Yearly`) to finest (`Secondly`).
+@derive(Copy, Eq, Ord, Hash)
+pub enum Frequency {
+    Yearly
+    Monthly
+    Weekly
+    Daily
+    Hourly
+    Minutely
+    Secondly
+}
+
+/// Returns the canonical uppercase RFC 5545 token for `f`.
+pub fn Frequency.to_ical(f: Frequency) -> str {
+    match f {
+        .Yearly => "YEARLY",
+        .Monthly => "MONTHLY",
+        .Weekly => "WEEKLY",
+        .Daily => "DAILY",
+        .Hourly => "HOURLY",
+        .Minutely => "MINUTELY",
+        .Secondly => "SECONDLY",
+    }
+}
+
+/// Parses a `FREQ` token (case-insensitive).
+pub fn Frequency.parse(s: str) -> Frequency fails { ParseError } {
+    if std.text.eq_ignore_ascii_case(s, "YEARLY") { return .Yearly }
+    if std.text.eq_ignore_ascii_case(s, "MONTHLY") { return .Monthly }
+    if std.text.eq_ignore_ascii_case(s, "WEEKLY") { return .Weekly }
+    if std.text.eq_ignore_ascii_case(s, "DAILY") { return .Daily }
+    if std.text.eq_ignore_ascii_case(s, "HOURLY") { return .Hourly }
+    if std.text.eq_ignore_ascii_case(s, "MINUTELY") { return .Minutely }
+    if std.text.eq_ignore_ascii_case(s, "SECONDLY") { return .Secondly }
+    fail ParseError.InvalidFrequency(s.clone())
+}
+
+impl std.Show for Frequency {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_ical())
+    }
+}
+
+/// Day of the week, ordered Monday (`0`) through Sunday (`6`).
+@derive(Copy, Eq, Ord, Hash)
+pub enum Weekday {
+    Mon
+    Tue
+    Wed
+    Thu
+    Fri
+    Sat
+    Sun
+}
+
+/// Number of days since Monday (`Mon = 0` .. `Sun = 6`).
+pub fn Weekday.num_days_from_monday(w: Weekday) -> u8 {
+    match w {
+        .Mon => 0u8,
+        .Tue => 1u8,
+        .Wed => 2u8,
+        .Thu => 3u8,
+        .Fri => 4u8,
+        .Sat => 5u8,
+        .Sun => 6u8,
+    }
+}
+
+/// Number of days since Sunday (`Sun = 0`, `Mon = 1` .. `Sat = 6`).
+pub fn Weekday.num_days_from_sunday(w: Weekday) -> u8 {
+    match w {
+        .Sun => 0u8,
+        .Mon => 1u8,
+        .Tue => 2u8,
+        .Wed => 3u8,
+        .Thu => 4u8,
+        .Fri => 5u8,
+        .Sat => 6u8,
+    }
+}
+
+/// Builds a [[Weekday]] from `0..=6` (`0 = Mon` .. `6 = Sun`).
+pub fn Weekday.from_num_days_from_monday(n: u8) -> Weekday {
+    match n % 7u8 {
+        0u8 => .Mon,
+        1u8 => .Tue,
+        2u8 => .Wed,
+        3u8 => .Thu,
+        4u8 => .Fri,
+        5u8 => .Sat,
+        _ => .Sun,
+    }
+}
+
+/// Converts a [[std.time.Weekday]] to [[Weekday]].
+pub fn Weekday.from_std(w: std.time.Weekday) -> Weekday {
+    match w {
+        .Mon => .Mon,
+        .Tue => .Tue,
+        .Wed => .Wed,
+        .Thu => .Thu,
+        .Fri => .Fri,
+        .Sat => .Sat,
+        .Sun => .Sun,
+    }
+}
+
+/// Returns the two-letter RFC 5545 weekday token (`"MO"`..`"SU"`).
+pub fn Weekday.to_ical(w: Weekday) -> str {
+    match w {
+        .Mon => "MO",
+        .Tue => "TU",
+        .Wed => "WE",
+        .Thu => "TH",
+        .Fri => "FR",
+        .Sat => "SA",
+        .Sun => "SU",
+    }
+}
+
+/// Parses a two-letter RFC 5545 weekday token (case-insensitive).
+pub fn Weekday.parse(s: str) -> Weekday fails { ParseError } {
+    if parse_weekday_bytes(s) is .Some(w) { return w }
+    fail ParseError.InvalidWeekday(s.clone())
+}
+
+priv fn parse_weekday_bytes(b: [u8]) -> Option<Weekday> {
+    if b.len() != 2u64 { return .None }
+    let c0: u8 = std.text.ascii_upper(b[0u64])
+    let c1: u8 = std.text.ascii_upper(b[1u64])
+    if c0 == 'M' && c1 == 'O' { return .Some(.Mon) }
+    if c0 == 'T' && c1 == 'U' { return .Some(.Tue) }
+    if c0 == 'W' && c1 == 'E' { return .Some(.Wed) }
+    if c0 == 'T' && c1 == 'H' { return .Some(.Thu) }
+    if c0 == 'F' && c1 == 'R' { return .Some(.Fri) }
+    if c0 == 'S' && c1 == 'A' { return .Some(.Sat) }
+    if c0 == 'S' && c1 == 'U' { return .Some(.Sun) }
+    .None
+}
+
+impl std.Show for Weekday {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_ical())
+    }
+}
+
+/// A `BYDAY` item: either every occurrence of a weekday (`MO`) or the nth occurrence (`2MO`, `-1FR`).
+@derive(Copy, Eq, Hash)
+pub enum NWeekday {
+    /// Every occurrence of the weekday within the period (e.g. `MO`).
+    Every(Weekday)
+    /// The nth occurrence of the weekday within the period (e.g. `1MO`, `2MO`, `-1FR`).
+    Nth(i16, Weekday)
+}
+
+/// Constructs an [[NWeekday]] from an optional ordinal and a [[Weekday]].
+pub fn NWeekday.new(ordinal: Option<i16>, weekday: Weekday) -> NWeekday {
+    match ordinal {
+        .Some(n) => .Nth(n, weekday),
+        .None => .Every(weekday),
+    }
+}
+
+/// Formats an [[NWeekday]] as RFC 5545 `BYDAY` syntax (`"MO"`, `"1MO"`, `"2MO"`, `"-1FR"`).
+pub fn NWeekday.to_ical(nw: NWeekday) -> str {
+    match nw {
+        .Every(w) => w.to_ical(),
+        .Nth(n, w) => {
+            let b = std.text.Builder.new()
+            b.push_i64(n.to_i64())
+            b.push_str(w.to_ical())
+            b.finish()
+        }
+    }
+}
+
+/// Parses an RFC 5545 `BYDAY` item such as `"MO"`, `"2MO"`, `"+1SU"`, or `"-1FR"`.
+pub fn NWeekday.parse(s: str) -> NWeekday fails { ParseError } {
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    if n < 2u64 {
+        fail ParseError.InvalidWeekday(s.clone())
+    }
+    let .Some(wd) = parse_weekday_bytes(bytes[n - 2u64..n]) else {
+        fail ParseError.InvalidWeekday(s.clone())
+    }
+    if n == 2u64 {
+        return .Every(wd)
+    }
+    let .Some(ord) = parse_signed_bytes(bytes[0u64..n - 2u64]) else {
+        fail ParseError.InvalidWeekday(s.clone())
+    }
+    if ord == 0i64 || ord < -366i64 || ord > 366i64 {
+        fail ParseError.InvalidWeekday(s.clone())
+    }
+    .Nth(ord.to_i16(), wd)
+}
+
+impl std.Ord for NWeekday {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        match (a, b) {
+            (.Every(w1), .Every(w2)) => std.Ord.cmp(w1.num_days_from_monday(), w2.num_days_from_monday()),
+            (.Every(_), .Nth(_, _)) => Ordering.Less,
+            (.Nth(_, _), .Every(_)) => Ordering.Greater,
+            (.Nth(n1, w1), .Nth(n2, w2)) => match std.Ord.cmp(n1, n2) {
+                Ordering.Equal => std.Ord.cmp(w1.num_days_from_monday(), w2.num_days_from_monday()),
+                ord => ord,
+            },
+        }
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Show for NWeekday {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_ical())
+    }
+}
+
+/// Time of day with second precision (`00:00:00`..`23:59:59`).
+@derive(Copy, Eq, Ord, Hash)
+pub struct TimeOfDay {
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+}
+
+/// Constructs a validated [[TimeOfDay]].
+pub fn TimeOfDay.new(hour: u8, minute: u8, second: u8) -> TimeOfDay fails { ParseError } {
+    if hour >= 24u8 || minute >= 60u8 || second >= 60u8 {
+        fail ParseError.InvalidDateTimeFormat("${hour}:${minute}:${second}")
+    }
+    TimeOfDay { hour, minute, second }
+}
+
+/// Seconds elapsed since midnight (`0..=86399`).
+pub fn TimeOfDay.secs_since_midnight(t: TimeOfDay) -> i64 {
+    t.hour.to_i64() * 3600i64 + t.minute.to_i64() * 60i64 + t.second.to_i64()
+}
+
+/// Strict signed ASCII integer parser over bytes supporting optional leading `+` or `-`.
+priv fn parse_signed_bytes(bytes: [u8]) -> Option<i64> {
+    if bytes.len() == 0u64 { return .None }
+    let idx: u64 = 0u64
+    let neg: bool = false
+    if bytes[0u64] == '+' {
+        idx = 1u64
+    } else if bytes[0u64] == '-' {
+        neg = true
+        idx = 1u64
+    }
+    if idx >= bytes.len() { return .None }
+    let acc: i64 = 0i64
+    while idx < bytes.len() {
+        let b: u8 = bytes[idx]
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d: i64 = (b - '0').to_i64()
+        acc = try {
+            let m: i64 = acc.checked_mul(10i64)?
+            m.checked_add(d)?
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+        idx += 1u64
+    }
+    .Some(if neg { -acc } else { acc })
+}
+
+/// Strict unsigned ASCII integer parser over bytes (digits only, non-empty).
+priv fn parse_unsigned_bytes(bytes: [u8]) -> Option<u64> {
+    if bytes.len() == 0u64 { return .None }
+    let acc: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if !std.text.is_ascii_digit(b) { return .None }
+        let d: u64 = (b - '0').to_u64()
+        acc = try {
+            let m: u64 = acc.checked_mul(10u64)?
+            m.checked_add(d)?
+        } catch {
+            std.Overflow { .. } => return .None,
+        }
+    }
+    .Some(acc)
+}
+
+/// Python-style modulo returning a result in `0..b` for `b > 0`.
+priv fn pymod_i64(a: i64, b: i64) -> i64 {
+    std.i64.rem_floor(a, b)
+}

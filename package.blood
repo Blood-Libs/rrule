@@ -1,0 +1,10 @@
+/// `rrule`: pure-Blood iCalendar RFC 5545 recurrence rule engine (`RRULE`, `EXRULE`, `RDATE`,
+/// `EXDATE`, `RRuleSet`), ported from `rrule-rs/rrule` (Apache-2.0). Zero `unsafe`, zero I/O,
+/// `caps: []`, compatible with native and `wasm32-unknown-unknown`.
+Package {
+    name: "rrule"
+    version: "0.1.0"
+    src: "src"
+    caps: []
+    test_deps: [Dep { name: "verify", source: .Blood }]
+}

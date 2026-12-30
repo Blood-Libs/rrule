@@ -1,0 +1,260 @@
+/// Recurrence rule specification (`RRule`) and validated executable rule (`ValidatedRRule`).
+namespace rrule
+
+/// Unvalidated RFC 5545 recurrence rule specification (`RRULE` value).
+///
+/// Construct programmatically with [[RRule.new]] + builder helpers or parse with [[RRule.parse]],
+/// then call [[RRule.validate]] (or [[RRule.build]]) against a `DTSTART` [[DateTime]].
+@derive(Eq)
+pub struct RRule {
+    pub freq: Frequency
+    pub interval: u16 = 1u16
+    pub count: Option<u32> = .None
+    pub until: Option<DateTime> = .None
+    pub week_start: Weekday = .Mon
+    pub by_set_pos: Vec<i32> = []
+    pub by_month: Vec<u8> = []
+    pub by_month_day: Vec<i8> = []
+    pub by_year_day: Vec<i16> = []
+    pub by_week_no: Vec<i8> = []
+    pub by_weekday: Vec<NWeekday> = []
+    pub by_hour: Vec<u8> = []
+    pub by_minute: Vec<u8> = []
+    pub by_second: Vec<u8> = []
+    pub by_easter: Option<i16> = .None
+}
+
+/// Internal finalized rule with `DTSTART` defaults applied and positive/negative month days split.
+@derive(Eq)
+priv struct FinalizedRule {
+    priv freq: Frequency
+    priv interval: u16
+    priv count: Option<u32>
+    priv until: Option<DateTime>
+    priv week_start: Weekday
+    priv by_set_pos: Vec<i32>
+    priv by_month: Vec<u8>
+    priv by_month_day: Vec<i8>
+    priv by_n_month_day: Vec<i8>
+    priv by_year_day: Vec<i16>
+    priv by_week_no: Vec<i8>
+    priv by_weekday: Vec<NWeekday>
+    priv by_hour: Vec<u8>
+    priv by_minute: Vec<u8>
+    priv by_second: Vec<u8>
+    priv by_easter: Option<i16>
+}
+
+/// A validated RFC 5545 recurrence rule bound to a `DTSTART`, ready for iteration and queries.
+@derive(Eq)
+pub struct ValidatedRRule {
+    pub dt_start: DateTime
+    pub spec: RRule
+    priv effective: FinalizedRule
+}
+
+/// Creates a new [[RRule]] with default fields (`interval = 1`, `week_start = Mon`).
+pub fn RRule.new(freq: Frequency) -> RRule {
+    RRule { freq }
+}
+
+/// Sets `INTERVAL`.
+pub fn RRule.with_interval(move r: RRule, interval: u16) -> RRule {
+    RRule { interval, ..r }
+}
+
+/// Sets `COUNT`.
+pub fn RRule.with_count(move r: RRule, count: u32) -> RRule {
+    RRule { count: .Some(count), ..r }
+}
+
+/// Sets `UNTIL`.
+pub fn RRule.with_until(move r: RRule, until: DateTime) -> RRule {
+    RRule { until: .Some(until.clone()), ..r }
+}
+
+/// Sets `WKST`.
+pub fn RRule.with_week_start(move r: RRule, week_start: Weekday) -> RRule {
+    RRule { week_start, ..r }
+}
+
+/// Sets `BYSETPOS`.
+pub fn RRule.with_by_set_pos(move r: RRule, move by_set_pos: Vec<i32>) -> RRule {
+    RRule { by_set_pos, ..r }
+}
+
+/// Sets `BYMONTH`.
+pub fn RRule.with_by_month(move r: RRule, move by_month: Vec<u8>) -> RRule {
+    RRule { by_month, ..r }
+}
+
+/// Sets `BYMONTHDAY`.
+pub fn RRule.with_by_month_day(move r: RRule, move by_month_day: Vec<i8>) -> RRule {
+    RRule { by_month_day, ..r }
+}
+
+/// Sets `BYYEARDAY`.
+pub fn RRule.with_by_year_day(move r: RRule, move by_year_day: Vec<i16>) -> RRule {
+    RRule { by_year_day, ..r }
+}
+
+/// Sets `BYWEEKNO`.
+pub fn RRule.with_by_week_no(move r: RRule, move by_week_no: Vec<i8>) -> RRule {
+    RRule { by_week_no, ..r }
+}
+
+/// Sets `BYDAY`.
+pub fn RRule.with_by_weekday(move r: RRule, move by_weekday: Vec<NWeekday>) -> RRule {
+    RRule { by_weekday, ..r }
+}
+
+/// Sets `BYHOUR`.
+pub fn RRule.with_by_hour(move r: RRule, move by_hour: Vec<u8>) -> RRule {
+    RRule { by_hour, ..r }
+}
+
+/// Sets `BYMINUTE`.
+pub fn RRule.with_by_minute(move r: RRule, move by_minute: Vec<u8>) -> RRule {
+    RRule { by_minute, ..r }
+}
+
+/// Sets `BYSECOND`.
+pub fn RRule.with_by_second(move r: RRule, move by_second: Vec<u8>) -> RRule {
+    RRule { by_second, ..r }
+}
+
+/// Sets `BYEASTER` (optional RFC extension: offset in days from Easter Sunday).
+pub fn RRule.with_by_easter(move r: RRule, offset: i16) -> RRule {
+    RRule { by_easter: .Some(offset), ..r }
+}
+
+/// Validates `r` against `dt_start` per RFC 5545 §3.3.10.
+pub fn RRule.validate(r: RRule, dt_start: DateTime) -> ValidatedRRule fails { RRuleError } {
+    validate_rrule(r, dt_start)?
+}
+
+/// Formats `r` as an RFC 5545 `RRULE` value string (without the `"RRULE:"` prefix).
+pub fn RRule.to_string(r: RRule) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("FREQ=")
+    b.push_str(r.freq.to_ical())
+
+    if r.until is .Some(u) {
+        b.push_str(";UNTIL=")
+        b.push_str(u.to_ical_basic())
+    }
+    if r.count is .Some(c) {
+        b.push_str(";COUNT=")
+        b.push_u64(c.to_u64())
+    }
+    if r.interval != 1u16 {
+        b.push_str(";INTERVAL=")
+        b.push_u64(r.interval.to_u64())
+    }
+    if r.week_start != .Mon {
+        b.push_str(";WKST=")
+        b.push_str(r.week_start.to_ical())
+    }
+    if r.by_set_pos.len() > 0u64 {
+        b.push_str(";BYSETPOS=")
+        push_i32_csv(mut b, r.by_set_pos)
+    }
+    if r.by_month.len() > 0u64 {
+        b.push_str(";BYMONTH=")
+        push_u8_csv(mut b, r.by_month)
+    }
+    if r.by_month_day.len() > 0u64 {
+        b.push_str(";BYMONTHDAY=")
+        push_i8_csv(mut b, r.by_month_day)
+    }
+    if r.by_week_no.len() > 0u64 {
+        b.push_str(";BYWEEKNO=")
+        push_i8_csv(mut b, r.by_week_no)
+    }
+    if r.by_hour.len() > 0u64 {
+        b.push_str(";BYHOUR=")
+        push_u8_csv(mut b, r.by_hour)
+    }
+    if r.by_minute.len() > 0u64 {
+        b.push_str(";BYMINUTE=")
+        push_u8_csv(mut b, r.by_minute)
+    }
+    if r.by_second.len() > 0u64 {
+        b.push_str(";BYSECOND=")
+        push_u8_csv(mut b, r.by_second)
+    }
+    if r.by_year_day.len() > 0u64 {
+        b.push_str(";BYYEARDAY=")
+        push_i16_csv(mut b, r.by_year_day)
+    }
+    if r.by_weekday.len() > 0u64 {
+        b.push_str(";BYDAY=")
+        for i in 0u64..r.by_weekday.len() {
+            if i > 0u64 { b.push_byte(',') }
+            b.push_str(r.by_weekday[i].to_ical())
+        }
+    }
+    if r.by_easter is .Some(e) {
+        b.push_str(";BYEASTER=")
+        b.push_i64(e.to_i64())
+    }
+    b.finish()
+}
+
+/// Formats `r` as a full iCalendar content line (`"RRULE:FREQ=..."`).
+pub fn RRule.to_ical_line(r: RRule) -> str {
+    let b = std.text.Builder.new()
+    b.push_str("RRULE:")
+    b.push_str(r.to_string())
+    b.finish()
+}
+
+impl std.Show for RRule {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+/// Formats `vr` as an RFC 5545 `RRULE` value string (without the `"RRULE:"` prefix).
+pub fn ValidatedRRule.to_string(vr: ValidatedRRule) -> str {
+    vr.spec.to_string()
+}
+
+/// Formats `vr` as a full iCalendar content line (`"RRULE:FREQ=..."`).
+pub fn ValidatedRRule.to_ical_line(vr: ValidatedRRule) -> str {
+    vr.spec.to_ical_line()
+}
+
+impl std.Show for ValidatedRRule {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_string())
+    }
+}
+
+priv fn push_u8_csv(mut b: std.text.Builder, xs: Vec<u8>) {
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_u64(xs[i].to_u64())
+    }
+}
+
+priv fn push_i8_csv(mut b: std.text.Builder, xs: Vec<i8>) {
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_i64(xs[i].to_i64())
+    }
+}
+
+priv fn push_i16_csv(mut b: std.text.Builder, xs: Vec<i16>) {
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_i64(xs[i].to_i64())
+    }
+}
+
+priv fn push_i32_csv(mut b: std.text.Builder, xs: Vec<i32>) {
+    for i in 0u64..xs.len() {
+        if i > 0u64 { b.push_byte(',') }
+        b.push_i64(xs[i].to_i64())
+    }
+}

@@ -1,0 +1,174 @@
+# rrule (Blood)
+
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rrule@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
+Pure-Blood iCalendar **RFC 5545** recurrence rule engine (`RRULE`, `EXRULE`, `RDATE`, `EXDATE`,
+`RRuleSet`) for **Blood v0.0.26**, ported from [`rrule-rs/rrule`](https://github.com/rrule-rs/rrule)
+(Apache-2.0).
+
+- **`caps: []` & `0 unsafe`**: 100% pure library with zero I/O, zero FFI, and zero runtime
+  dependencies (only `pkg/verify` in `test_deps`).
+- **Target portability**: works identically on native, Blood VM (`--engine vm`), and
+  `wasm32-unknown-unknown`.
+- **Zero-regex hand-written parser**: strict RFC 5545 §3.1 line unfolding, typed errors
+  (`fails { RRuleError }`), and faithful string round-trip serialization.
+- **Full timezone & DST support without host syscalls**: UTC, floating time, fixed offsets,
+  built-in IANA registry (with historical + modern DST transition regimes), arbitrary POSIX TZ
+  strings (`Tz.from_posix`), and pure RFC 8536/9636 TZif v1–v4 binary parsing (`Tz.from_tzif`).
+
+## Installation
+
+Add via Blood package manager from a local path or Git repository:
+
+```sh
+blood pkg add github:blood-libs/rrule@v0.1.0
+```
+
+Or in `package.blood`:
+
+```blood
+Package {
+    name: "my-calendar"
+    deps: [
+        Dep { name: "rrule", source: .Git { url: "https://github.com/blood-libs/rrule.git", tag: "v0.1.0" } }
+    ]
+}
+```
+
+## Quick Start
+
+### Parsing and iterating an `RRuleSet`
+
+```blood
+namespace example
+
+test "last business day of each month" {
+    let set: rrule.RRuleSet = rrule.RRuleSet.parse(
+        "DTSTART;TZID=America/New_York:20240101T090000\nRRULE:FREQ=MONTHLY;COUNT=4;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1"
+    )?
+    let res: rrule.RRuleResult = set.all(100u64)
+    assert res.dates.len() == 4u64
+    assert !res.limited
+    assert res.dates[0u64].to_rfc3339_offset() == "2024-01-31T09:00:00-05:00"
+    assert res.dates[1u64].to_rfc3339_offset() == "2024-02-29T09:00:00-05:00"
+    assert res.dates[2u64].to_rfc3339_offset() == "2024-03-29T09:00:00-04:00"
+    assert res.dates[3u64].to_rfc3339_offset() == "2024-04-30T09:00:00-04:00"
+}
+```
+
+### Building programmatically & querying (`between`, `after`, `before`, `for`)
+
+```blood
+namespace example
+
+test "programmatic builder and range queries" {
+    let start: rrule.DateTime = rrule.DateTime.utc(2024i32, 1u8, 1u8, 9u8, 0u8, 0u8)?
+    let rule: rrule.ValidatedRRule = rrule.RRule.new(.Weekly)
+        .with_interval(2u16)
+        .with_count(6u32)
+        .with_week_start(.Sun)
+        .with_by_weekday([.Every(.Mon), .Every(.Fri)])
+        .validate(start)?
+
+    let set: rrule.RRuleSet = rrule.RRuleSet.new(start)
+        .add_rrule(move rule)
+        .add_exdate(rrule.DateTime.utc(2024i32, 1u8, 5u8, 9u8, 0u8, 0u8)?)
+
+    let lo: rrule.DateTime = rrule.DateTime.utc(2024i32, 1u8, 1u8, 0u8, 0u8, 0u8)?
+    let hi: rrule.DateTime = rrule.DateTime.utc(2024i32, 1u8, 20u8, 0u8, 0u8, 0u8)?
+    let window: Vec<rrule.DateTime> = set.between(lo, hi, true)
+    assert window.len() == 3u64
+
+    // Pull occurrences lazily with `std.Iter<DateTime>`
+    for dt in set.iter() {
+        let _iso: str = dt.to_rfc3339()
+    }
+}
+```
+
+## RFC 5545 & Upstream `rrule-rs` Parity Table
+
+| Feature | RFC 5545 | `rrule-rs` (`0.14.0`) | `rrule` (Blood) | Notes |
+|---|---|---|---|---|
+| `FREQ` (`YEARLY`..`SECONDLY`, all 7) | §3.3.10 | Full | Full | Exact civil calendar (`std.time` Neri-Schneider arithmetic, `-10000..=10000`) |
+| `INTERVAL` | §3.3.10 | Full | Full | Rejects `INTERVAL=0` |
+| `COUNT` & `UNTIL` | §3.3.10 | Partial | **Full** | Enforces RFC 5545 mutual exclusion (`COUNT` + `UNTIL` rejected) |
+| `WKST` (`MO`..`SU`) | §3.3.10 | Full | Full | Affects `WEEKLY` periods and `BYWEEKNO` |
+| `BYMONTH` (`1..=12`) | §3.3.10 | Full | Full | Sorted & deduplicated |
+| `BYMONTHDAY` (`-31..-1`, `1..31`) | §3.3.10 | Full (lost `-N` on Display) | **Full** | Preserves negative values on serialization round-trip |
+| `BYYEARDAY` (`-366..-1`, `1..366`) | §3.3.10 | Full | Full | Leap-year aware (`366` / `-366`) |
+| `BYWEEKNO` (`-53..-1`, `1..53`) | §3.3.10 | Full (Jan spillover bug) | **Full** | Fixes previous-year spillover length calculation |
+| `BYDAY` (plain + ordinals `2MO`, `-1FR`, `1SU`) | §3.3.10 | Partial (`1MO`->`MO`, no union) | **Full** | Preserves `1MO` vs `MO`; supports mixed plain+ordinal union and `-5MO` |
+| `BYHOUR`, `BYMINUTE`, `BYSECOND` | §3.3.10 | Full | Full | O(1)-memory cyclic-group loop detection for unreachable intervals |
+| `BYSETPOS` (`-366..-1`, `1..366`) | §3.3.10 | Full | **Full** | Exact integer math (no float floor); validated before default fill |
+| `BYEASTER` (extension) | Non-RFC | Feature-gated | Full | Always available via Gauss/Meeus algorithm |
+| `DTSTART`, `RDATE`, `EXDATE`, `EXRULE` | §3.8.5 | Full (`exrule` feature) | **Full** | Always enabled; CRLF + RFC 5545 §3.1 line unfolding + quoted params |
+| `RRuleSet` k-way merge | §3.8.5 | Merge (allows dups) | **Full** | Strictly ascending, deduplicated merge subtracting `EXDATE` & `EXRULE` with O(1) per-rule memory |
+| Operations: `all`, `between`, `after`, `before`, `iter` | — | `all`, `after`/`before` filters | **Full** | Both point queries (`after`/`before`/`between`) and builder filters (`with_after`/`with_before`) + `std.Iter<DateTime>` |
+| Timezones & DST | §3.3.5 | `chrono-tz` + system `Local` | **Full** | UTC, Floating, FixedOffset, built-in IANA DB (100+ zones w/ historical regimes), POSIX TZ, pure TZif v1–v4 binary parser |
+| `RDATE;VALUE=PERIOD` | §3.8.5.2 | Not supported | Not supported | Documented limitation (same as upstream) |
+| Serde / CLI binary | — | Optional features | N/A | Pure library package (`caps: []`) |
+
+## Known Limitations
+
+- **`RDATE;VALUE=PERIOD`:** Explicit duration/end-time period values in `RDATE` are not parsed
+  (matches upstream `rrule-rs`).
+- **Built-in IANA coverage:** The zero-I/O built-in registry covers ~120 widely used IANA zones and
+  legacy aliases with accurate historical (e.g., US pre-2007 vs 2007+, EU 1981–1995 vs 1996+, Brazil
+  historical vs post-2019) and modern DST transition rules. For obscure historical transitions or
+  unlisted zones, callers can construct a `Tz` directly from a POSIX TZ string (`Tz.from_posix`) or
+  any standard zoneinfo TZif v1–v4 binary payload (`Tz.from_tzif`) without leaving `caps: []`.
+- **Host system `Local` timezone:** Because `rrule` is strictly `caps: []` (zero I/O and
+  `wasm32-unknown-unknown` compatible), `Tz.local()` aliases RFC 5545 floating wall-clock time
+  (`Tz.floating()`) rather than querying OS environment/files.
+
+## Architecture
+
+| File | Responsibility |
+|---|---|
+| `src/error.blood` | Typed `RRuleError`, `ParseError`, and `ValidationError` enums |
+| `src/types.blood` | `Frequency`, `Weekday`, `NWeekday`, `TimeOfDay`, strict ASCII scanners |
+| `src/tz.blood` | Pure `Tz`, `ZoneInfo`, `LocalResolve`, POSIX TZ evaluator, TZif v1–v4 decoder, built-in IANA DB |
+| `src/datetime.blood` | Zoned `DateTime`, proleptic Gregorian helpers, strict & DST-lenient constructors, RFC 3339 / iCalendar formatters |
+| `src/rrule.blood` | `RRule`, `ValidatedRRule`, fluent builder API, RFC 5545 serializer |
+| `src/validator.blood` | RFC 5545 §3.3.10 semantic validation & `DTSTART` finalization |
+| `src/parser.blood` | Zero-regex RFC 5545 content-line parser, line unfolder, parameter parser |
+| `src/iter.blood` | `YearInfo`, `MonthInfo`, `CounterDate`, `BYSETPOS`, Gauss Easter, `RRuleIter` (`std.Iter<DateTime>`) |
+| `src/rruleset.blood` | `RRuleSet`, `RRuleSetIter` (sorted deduplicated k-way merge), `all`/`between`/`after`/`before` |
+| `src/lib.blood` | Top-level `parse_rule` and `parse_set` convenience functions |
+
+## Running Checks & Tests
+
+```sh
+blood check
+blood test --engine vm
+blood lint
+```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rrule-rs/rrule` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18275278854181473741`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** Parse 36 RFC 5545 `RRuleSet` definitions (UTC + `America/New_York`, `Europe/Berlin`, `America/Sao_Paulo` DST, `EXDATE`/`RDATE`, `BYSETPOS`, `BYWEEKNO`) and materialize up to 200 occurrences each.
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 2.334 ms/call | 1.854 ms/call | Rust 1.26× faster |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 2212 KiB | 5160 KiB | -57% |
+| **Native ELF binary** (stripped release) | 396.1 KiB | 3285.4 KiB | -88% |
+| **Release build time** (cold) | 5.4s | 13.0s | 2.4× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 4.799 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 291.4 KiB / **92.5 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 178.0 KiB / **67.9 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=68 executed=68 passed=68 failed=0 skipped=0 refused=0` (2.35s) | — | 0 failed, 0 refused |
+
+> **Honest note:** Blood is within 1.26× of Rust natively with 88% smaller binary (`396 KiB` vs `3.28 MB`) and 57% lower RSS, and runs 100% freestanding in WASM32 (`67.9 KiB` Oz gz, 0 host imports). Rust `rrule` pulls 11 `wasm-bindgen` host imports (`Date::getTimezoneOffset`) via `chrono`.
+<!-- blood-libs:benchmarks:end -->
+
+## License & Credits
+
+Licensed under the **Apache License, Version 2.0** ([`LICENSE`](LICENSE)).
+See [`NOTICE.md`](NOTICE.md) for upstream `rrule-rs/rrule` attribution and copyright notices.

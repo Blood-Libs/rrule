@@ -1,0 +1,398 @@
+/// Zoned civil `DateTime` over the proleptic Gregorian calendar (`-10_000..=10_000` and beyond).
+namespace rrule
+
+/// A zoned date-time with second precision, ordered and compared by exact UTC instant (`timestamp`).
+pub struct DateTime {
+    pub year: i32
+    pub month: u8
+    pub day: u8
+    pub hour: u8
+    pub minute: u8
+    pub second: u8
+    /// Active UTC offset in seconds east of UTC at this occurrence.
+    pub offset_secs: i32
+    /// Associated timezone (`Utc`, `Floating`, fixed offset, IANA, POSIX, or TZif).
+    pub tz: Tz
+}
+
+/// Returns `true` if `year` is a Gregorian leap year.
+pub fn is_leap_year(year: i32) -> bool {
+    std.time.is_leap(year)
+}
+
+/// Number of days in `year` (`365` or `366`).
+pub fn year_len(year: i32) -> u16 {
+    if std.time.is_leap(year) { 366u16 } else { 365u16 }
+}
+
+/// Number of days in `(year, month)` (`1..=12`).
+pub fn days_in_month(year: i32, month: u8) -> u8 {
+    if month < 1u8 || month > 12u8 { return 0u8 }
+    std.time.days_in_month(year, std.time.Month(month))
+}
+
+/// Days elapsed from `1970-01-01` to `(year, month, day)`.
+pub fn days_from_ymd(year: i32, month: u8, day: u8) -> i64 {
+    std.time.days_from_civil(std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(day),
+    })
+}
+
+/// Converts days since `1970-01-01` to `(year, month, day)`.
+pub fn ymd_from_days(days: i64) -> (i32, u8, u8) {
+    let d: std.time.Date = std.time.civil_from_days(days)
+    let m: u8 = d.month
+    let day: u8 = d.day
+    (d.year, m, day)
+}
+
+/// Weekday for a Gregorian civil date.
+pub fn weekday_from_ymd(year: i32, month: u8, day: u8) -> Weekday {
+    Weekday.from_std(std.time.weekday(std.time.Date {
+        year,
+        month: std.time.Month(month),
+        day: std.time.Day(day),
+    }))
+}
+
+/// Seconds since `1970-01-01T00:00:00Z` for `dt`.
+pub fn DateTime.timestamp(dt: DateTime) -> i64 {
+    let days: i64 = days_from_ymd(dt.year, dt.month, dt.day)
+    let tod: i64 = dt.hour.to_i64() * 3600i64 + dt.minute.to_i64() * 60i64 + dt.second.to_i64()
+    days * SECS_PER_DAY + tod - dt.offset_secs.to_i64()
+}
+
+/// Strict constructor in `tz`: validates the civil date/time and rejects DST gaps and ambiguous folds.
+pub fn DateTime.from_ymd_hms(
+    tz: Tz,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> DateTime fails { ParseError } {
+    datetime_from_ymd_hms_for_prop(tz, year, month, day, hour, minute, second, "DATETIME", "")?
+}
+
+/// Strict constructor with property & raw value context for detailed [[ParseError]] diagnostics.
+priv fn datetime_from_ymd_hms_for_prop(
+    tz: Tz,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+    property: str,
+    raw_value: str,
+) -> DateTime fails { ParseError } {
+    let label: str = if raw_value.len() > 0u64 { raw_value.clone() } else { format_civil_iso(year, month, day, hour, minute, second) }
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > days_in_month(year, month) || hour >= 24u8 || minute >= 60u8 || second >= 60u8 {
+        fail ParseError.InvalidDateTime { value: label, property: property.clone() }
+    }
+    match tz.resolve_civil(year, month, day, hour, minute, second) {
+        .Unique(zi) => DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_secs: zi.offset_secs,
+            tz: tz.clone(),
+        }
+        .Gap { .. } => fail ParseError.InvalidDateTimeInTimezone {
+            value: label,
+            property: property.clone(),
+            tz: tz.name.clone(),
+        }
+        .Ambiguous { earlier, later } => {
+            let d1 = DateTime { year, month, day, hour, minute, second, offset_secs: earlier.offset_secs, tz: tz.clone() }
+            let d2 = DateTime { year, month, day, hour, minute, second, offset_secs: later.offset_secs, tz: tz.clone() }
+            fail ParseError.AmbiguousDateTimeInTimezone {
+                value: label,
+                property: property.clone(),
+                tz: tz.name.clone(),
+                earlier: d1.to_rfc3339(),
+                later: d2.to_rfc3339(),
+            }
+        }
+    }
+}
+
+/// Lenient DST-aware constructor used by the recurrence generator per RFC 5545 §3.3.5:
+/// - Unique local time -> exact wall time.
+/// - Fall-back fold (ambiguous) -> chooses the first (earlier) occurrence, never duplicating.
+/// - Spring-forward gap (non-existent) -> shifts forward by the gap duration into the post-transition offset.
+pub fn DateTime.from_ymd_hms_lenient(
+    tz: Tz,
+    year: i32,
+    month: u8,
+    day: u8,
+    hour: u8,
+    minute: u8,
+    second: u8,
+) -> Option<DateTime> {
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > days_in_month(year, month) || hour >= 24u8 || minute >= 60u8 || second >= 60u8 {
+        return .None
+    }
+    let days: i64 = days_from_ymd(year, month, day)
+    let tod: i64 = hour.to_i64() * 3600i64 + minute.to_i64() * 60i64 + second.to_i64()
+    let local_secs: i64 = days * SECS_PER_DAY + tod
+    match tz.resolve_local(local_secs) {
+        .Unique(zi) => .Some(DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_secs: zi.offset_secs,
+            tz: tz.clone(),
+        }),
+        .Ambiguous { earlier, .. } => .Some(DateTime {
+            year,
+            month,
+            day,
+            hour,
+            minute,
+            second,
+            offset_secs: earlier.offset_secs,
+            tz: tz.clone(),
+        }),
+        .Gap { before, .. } => {
+            // Advance past the gap by interpreting the nominal wall time with the pre-gap offset
+            // (equivalently shifting wall time forward by `gap_secs` into the post-gap offset).
+            let utc_secs: i64 = local_secs - before.offset_secs.to_i64()
+            .Some(DateTime.from_utc_timestamp(tz, utc_secs))
+        }
+    }
+}
+
+/// Convenience constructor for UTC datetimes.
+pub fn DateTime.utc(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime fails { ParseError } {
+    DateTime.from_ymd_hms(Tz.utc(), year, month, day, hour, minute, second)?
+}
+
+/// Convenience constructor for floating (timezone-unaware) datetimes.
+pub fn DateTime.floating(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> DateTime fails { ParseError } {
+    DateTime.from_ymd_hms(Tz.floating(), year, month, day, hour, minute, second)?
+}
+
+/// Converts a Unix timestamp (seconds since `1970-01-01T00:00:00Z`) into a [[DateTime]] in `tz`.
+pub fn DateTime.from_utc_timestamp(tz: Tz, unix_secs: i64) -> DateTime {
+    let zi: ZoneInfo = tz.offset_at(unix_secs)
+    let local_secs: i64 = unix_secs + zi.offset_secs.to_i64()
+    let days: i64 = std.i64.div_floor(local_secs, SECS_PER_DAY)
+    let rem: i64 = local_secs - days * SECS_PER_DAY
+    let (year, month, day) = ymd_from_days(days)
+    let hour: u8 = (rem / 3600i64).to_u8()
+    let minute: u8 = ((rem % 3600i64) / 60i64).to_u8()
+    let second: u8 = (rem % 60i64).to_u8()
+    DateTime { year, month, day, hour, minute, second, offset_secs: zi.offset_secs, tz: tz.clone() }
+}
+
+/// Projects `dt` into another timezone `tz` representing the same UTC instant.
+pub fn DateTime.with_timezone(dt: DateTime, tz: Tz) -> DateTime {
+    DateTime.from_utc_timestamp(tz, dt.timestamp())
+}
+
+/// Weekday of `dt` in its local timezone.
+pub fn DateTime.weekday(dt: DateTime) -> Weekday {
+    weekday_from_ymd(dt.year, dt.month, dt.day)
+}
+
+/// Zero-based ordinal day of the year (`0` = Jan 1, `364`/`365` = Dec 31).
+pub fn DateTime.ordinal0(dt: DateTime) -> u16 {
+    let jan1: i64 = days_from_ymd(dt.year, 1u8, 1u8)
+    let cur: i64 = days_from_ymd(dt.year, dt.month, dt.day)
+    (cur - jan1).to_u16()
+}
+
+/// Exact structural equality (same civil components, active offset, and timezone).
+pub fn DateTime.eq_exact(a: DateTime, b: DateTime) -> bool {
+    a.year == b.year
+        && a.month == b.month
+        && a.day == b.day
+        && a.hour == b.hour
+        && a.minute == b.minute
+        && a.second == b.second
+        && a.offset_secs == b.offset_secs
+        && a.tz == b.tz
+}
+
+/// Formats `dt` as RFC 3339 (`YYYY-MM-DDTHH:MM:SSZ` for UTC, `YYYY-MM-DDTHH:MM:SS±HH:MM` for
+/// zoned/offset, and `YYYY-MM-DDTHH:MM:SS` for floating).
+pub fn DateTime.to_rfc3339(dt: DateTime) -> str {
+    let b = std.text.Builder.new()
+    push_civil_iso(mut b, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    if dt.tz.is_utc() {
+        b.push_byte('Z')
+    } else if !dt.tz.is_floating() {
+        b.push_str(format_offset_hhmm(dt.offset_secs))
+    }
+    b.finish()
+}
+
+/// Formats `dt` as RFC 3339 always using numeric `±HH:MM` offset (including `+00:00` for UTC).
+pub fn DateTime.to_rfc3339_offset(dt: DateTime) -> str {
+    let b = std.text.Builder.new()
+    push_civil_iso(mut b, dt.year, dt.month, dt.day, dt.hour, dt.minute, dt.second)
+    b.push_str(format_offset_hhmm(dt.offset_secs))
+    b.finish()
+}
+
+/// Formats `dt` as compact iCalendar basic datetime (`YYYYMMDDTHHMMSSZ` or `YYYYMMDDTHHMMSS`).
+pub fn DateTime.to_ical_basic(dt: DateTime) -> str {
+    let b = std.text.Builder.new()
+    push_four_digit_year(mut b, dt.year)
+    push_two_digits(mut b, dt.month.to_u64())
+    push_two_digits(mut b, dt.day.to_u64())
+    b.push_byte('T')
+    push_two_digits(mut b, dt.hour.to_u64())
+    push_two_digits(mut b, dt.minute.to_u64())
+    push_two_digits(mut b, dt.second.to_u64())
+    if dt.tz.is_utc() {
+        b.push_byte('Z')
+    }
+    b.finish()
+}
+
+/// Writes an RFC 5545 §3.2 parameter value, double-quoting if it contains `:`, `;`, or `,`.
+priv fn push_ical_param_value(mut b: std.text.Builder, val: str) {
+    let bytes: [u8] = val
+    let needs_quote: bool = for i in 0u64..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == ':' || c == ';' || c == ',' {
+            break true
+        }
+    } else {
+        false
+    }
+    if needs_quote {
+        b.push_byte('"')
+        b.push_str(val)
+        b.push_byte('"')
+    } else {
+        b.push_str(val)
+    }
+}
+
+/// Formats `dt` as iCalendar property suffix (`:YYYYMMDDTHHMMSSZ`, `;TZID=...:YYYYMMDDTHHMMSS`,
+/// or `:YYYYMMDDTHHMMSS` for floating).
+pub fn DateTime.to_ical_property_suffix(dt: DateTime) -> str {
+    let b = std.text.Builder.new()
+    if !dt.tz.is_utc() && !dt.tz.is_floating() {
+        b.push_str(";TZID=")
+        push_ical_param_value(mut b, dt.tz.name)
+    }
+    b.push_byte(':')
+    b.push_str(dt.to_ical_basic())
+    b.finish()
+}
+
+/// Parses an RFC 3339 datetime string (e.g. `"1997-09-02T09:00:00-04:00"` or `"2021-01-01T00:00:00Z"`).
+pub fn DateTime.parse_rfc3339(s: str) -> DateTime fails { ParseError } {
+    let bytes: [u8] = s
+    if bytes.len() < 19u64 {
+        fail ParseError.InvalidDateTimeFormat(s.clone())
+    }
+    if bytes[4u64] != '-' || bytes[7u64] != '-' || (bytes[10u64] != 'T' && bytes[10u64] != 't' && bytes[10u64] != ' ') || bytes[13u64] != ':' || bytes[16u64] != ':' {
+        fail ParseError.InvalidDateTimeFormat(s.clone())
+    }
+    let year: i32 = parse_fixed_digits(bytes, 0u64, 4u64, s)?.to_i32()
+    let month: u8 = parse_fixed_digits(bytes, 5u64, 2u64, s)?.to_u8()
+    let day: u8 = parse_fixed_digits(bytes, 8u64, 2u64, s)?.to_u8()
+    let hour: u8 = parse_fixed_digits(bytes, 11u64, 2u64, s)?.to_u8()
+    let minute: u8 = parse_fixed_digits(bytes, 14u64, 2u64, s)?.to_u8()
+    let second: u8 = parse_fixed_digits(bytes, 17u64, 2u64, s)?.to_u8()
+    if month < 1u8 || month > 12u8 || day < 1u8 || day > days_in_month(year, month) || hour >= 24u8 || minute >= 60u8 || second >= 60u8 {
+        fail ParseError.InvalidDateTimeFormat(s.clone())
+    }
+    if bytes.len() == 19u64 {
+        return DateTime { year, month, day, hour, minute, second, offset_secs: 0i32, tz: Tz.floating() }
+    }
+    let tail: u8 = bytes[19u64]
+    if (tail == 'Z' || tail == 'z') && bytes.len() == 20u64 {
+        return DateTime { year, month, day, hour, minute, second, offset_secs: 0i32, tz: Tz.utc() }
+    }
+    if (tail == '+' || tail == '-') && bytes.len() == 25u64 && bytes[22u64] == ':' {
+        let oh: u64 = parse_fixed_digits(bytes, 20u64, 2u64, s)?
+        let om: u64 = parse_fixed_digits(bytes, 23u64, 2u64, s)?
+        if oh > 23u64 || om > 59u64 {
+            fail ParseError.InvalidDateTimeFormat(s.clone())
+        }
+        let mag: i32 = (oh * 3600u64 + om * 60u64).to_i32()
+        let off: i32 = if tail == '-' { -mag } else { mag }
+        let tz: Tz = if off == 0i32 { Tz.utc() } else { Tz.fixed(off) }
+        return DateTime { year, month, day, hour, minute, second, offset_secs: off, tz }
+    }
+    fail ParseError.InvalidDateTimeFormat(s.clone())
+}
+
+impl std.Eq for DateTime {
+    fn eq(a: Self, b: Self) -> bool {
+        a.timestamp() == b.timestamp()
+    }
+}
+
+impl std.Ord for DateTime {
+    fn cmp(a: Self, b: Self) -> Ordering {
+        std.Ord.cmp(a.timestamp(), b.timestamp())
+    }
+    fn unordered(_v: Self) -> bool { false }
+}
+
+impl std.Show for DateTime {
+    fn show(x: Self, mut s: str) {
+        s.push(x.to_rfc3339())
+    }
+}
+
+priv fn push_four_digit_year(mut b: std.text.Builder, year: i32) {
+    let neg: bool = year < 0i32
+    let mag: u64 = if neg { -(year.to_i64()) } else { year.to_i64() }.to_u64()
+    if neg { b.push_byte('-') }
+    if mag < 10u64 { b.push_str("000") }
+    else if mag < 100u64 { b.push_str("00") }
+    else if mag < 1000u64 { b.push_byte('0') }
+    b.push_u64(mag)
+}
+
+priv fn push_civil_iso(mut b: std.text.Builder, year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) {
+    push_four_digit_year(mut b, year)
+    b.push_byte('-')
+    push_two_digits(mut b, month.to_u64())
+    b.push_byte('-')
+    push_two_digits(mut b, day.to_u64())
+    b.push_byte('T')
+    push_two_digits(mut b, hour.to_u64())
+    b.push_byte(':')
+    push_two_digits(mut b, minute.to_u64())
+    b.push_byte(':')
+    push_two_digits(mut b, second.to_u64())
+}
+
+priv fn format_civil_iso(year: i32, month: u8, day: u8, hour: u8, minute: u8, second: u8) -> str {
+    let b = std.text.Builder.new()
+    push_civil_iso(mut b, year, month, day, hour, minute, second)
+    b.finish()
+}
+
+priv fn parse_fixed_digits(bytes: [u8], at: u64, count: u64, raw: str) -> u64 fails { ParseError } {
+    if at + count > bytes.len() {
+        fail ParseError.InvalidDateTimeFormat(raw.clone())
+    }
+    let acc: u64 = 0u64
+    for i in 0u64..count {
+        let ch: u8 = bytes[at + i]
+        if !std.text.is_ascii_digit(ch) {
+            fail ParseError.InvalidDateTimeFormat(raw.clone())
+        }
+        acc = acc * 10u64 + (ch - '0').to_u64()
+    }
+    acc
+}

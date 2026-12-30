@@ -1,0 +1,403 @@
+/// RFC 5545 §3.3.10 recurrence rule validation and finalization against `DTSTART`.
+namespace rrule
+
+/// Minimum supported civil year for `DTSTART` and recurrence expansion.
+pub const MIN_YEAR: i32 = -10_000i32
+
+/// Maximum supported civil year for `DTSTART` and recurrence expansion.
+pub const MAX_YEAR: i32 = 10_000i32
+
+priv fn check_year_in_range(year: i32) fails { RRuleError } {
+    if year < MIN_YEAR || year > MAX_YEAR {
+        fail RRuleError.Validation(.InvalidFieldValueRange {
+            field: "YEAR",
+            value: "$year",
+            start_idx: "$MIN_YEAR",
+            end_idx: "$MAX_YEAR",
+        })
+    }
+}
+
+/// Validates `r` against `dt_start` and returns a [[ValidatedRRule]] ready for iteration.
+pub fn validate_rrule(r: RRule, dt_start: DateTime) -> ValidatedRRule fails { RRuleError } {
+    // 1. INTERVAL >= 1
+    if r.interval == 0u16 {
+        fail RRuleError.Validation(.InvalidInterval(0u16))
+    }
+
+    // 2. RFC 5545 §3.3.10 mutual exclusion: COUNT and UNTIL MUST NOT both occur.
+    if r.count is .Some(_) {
+        if r.until is .Some(_) {
+            fail RRuleError.Validation(.CountAndUntilBothSet)
+        }
+    }
+
+    // 3. DTSTART year bounds
+    if dt_start.year < MIN_YEAR || dt_start.year > MAX_YEAR {
+        fail RRuleError.Validation(.StartYearOutOfRange(dt_start.year))
+    }
+
+    // 4. UNTIL timezone compatibility and ordering vs DTSTART
+    if r.until is .Some(until) {
+        if dt_start.tz.is_floating() {
+            if !until.tz.is_floating() && !until.tz.is_utc() {
+                fail RRuleError.Validation(.DtStartUntilMismatchTimezone {
+                    dt_start_tz: dt_start.tz.name.clone(),
+                    until_tz: until.tz.name.clone(),
+                })
+            }
+        } else {
+            if !until.tz.is_utc() {
+                fail RRuleError.Validation(.DtStartUntilMismatchTimezone {
+                    dt_start_tz: dt_start.tz.name.clone(),
+                    until_tz: until.tz.name.clone(),
+                })
+            }
+        }
+        if until.timestamp() < dt_start.timestamp() {
+            fail RRuleError.Validation(.UntilBeforeStart {
+                until: until.to_rfc3339(),
+                dt_start: dt_start.to_rfc3339(),
+            })
+        }
+    }
+
+    // 5. BYSETPOS (checked before filling DTSTART defaults!)
+    if r.by_set_pos.len() > 0u64 {
+        for i in 0u64..r.by_set_pos.len() {
+            let p: i32 = r.by_set_pos[i]
+            if p == 0i32 {
+                fail RRuleError.Validation(.InvalidFieldValue { field: "BYSETPOS", value: "0" })
+            }
+            if p < -366i32 || p > 366i32 {
+                fail RRuleError.Validation(.InvalidFieldValueRange {
+                    field: "BYSETPOS",
+                    value: "$p",
+                    start_idx: "-366",
+                    end_idx: "366",
+                })
+            }
+        }
+        let has_other_by: bool = r.by_easter is .Some(_)
+            || r.by_hour.len() > 0u64
+            || r.by_minute.len() > 0u64
+            || r.by_second.len() > 0u64
+            || r.by_month_day.len() > 0u64
+            || r.by_month.len() > 0u64
+            || r.by_year_day.len() > 0u64
+            || r.by_week_no.len() > 0u64
+            || r.by_weekday.len() > 0u64
+        if !has_other_by {
+            fail RRuleError.Validation(.BySetPosWithoutByRule)
+        }
+    }
+
+    // 6. BYMONTH: 1..=12
+    for i in 0u64..r.by_month.len() {
+        let m: u8 = r.by_month[i]
+        if m < 1u8 || m > 12u8 {
+            fail RRuleError.Validation(.InvalidFieldValueRange {
+                field: "BYMONTH",
+                value: "$m",
+                start_idx: "1",
+                end_idx: "12",
+            })
+        }
+    }
+
+    // 7. BYMONTHDAY: -31..=31, != 0, forbidden with WEEKLY
+    if r.by_month_day.len() > 0u64 {
+        if r.freq == .Weekly {
+            fail RRuleError.Validation(.InvalidByRuleAndFrequency { by_rule: "BYMONTHDAY", freq: r.freq })
+        }
+        for i in 0u64..r.by_month_day.len() {
+            let d: i8 = r.by_month_day[i]
+            if d == 0i8 {
+                fail RRuleError.Validation(.InvalidFieldValue { field: "BYMONTHDAY", value: "0" })
+            }
+            if d < -31i8 || d > 31i8 {
+                fail RRuleError.Validation(.InvalidFieldValueRange {
+                    field: "BYMONTHDAY",
+                    value: "$d",
+                    start_idx: "-31",
+                    end_idx: "31",
+                })
+            }
+        }
+    }
+
+    // 8. BYYEARDAY: -366..=366, != 0, forbidden with DAILY/WEEKLY/MONTHLY
+    if r.by_year_day.len() > 0u64 {
+        if r.freq is .Daily | .Weekly | .Monthly {
+            fail RRuleError.Validation(.InvalidByRuleAndFrequency { by_rule: "BYYEARDAY", freq: r.freq })
+        }
+        for i in 0u64..r.by_year_day.len() {
+            let yd: i16 = r.by_year_day[i]
+            if yd == 0i16 {
+                fail RRuleError.Validation(.InvalidFieldValue { field: "BYYEARDAY", value: "0" })
+            }
+            if yd < -366i16 || yd > 366i16 {
+                fail RRuleError.Validation(.InvalidFieldValueRange {
+                    field: "BYYEARDAY",
+                    value: "$yd",
+                    start_idx: "-366",
+                    end_idx: "366",
+                })
+            }
+        }
+    }
+
+    // 9. BYWEEKNO: -53..=53, != 0, only allowed with YEARLY
+    if r.by_week_no.len() > 0u64 {
+        if r.freq != .Yearly {
+            fail RRuleError.Validation(.InvalidByRuleAndFrequency { by_rule: "BYWEEKNO", freq: r.freq })
+        }
+        for i in 0u64..r.by_week_no.len() {
+            let wn: i8 = r.by_week_no[i]
+            if wn == 0i8 {
+                fail RRuleError.Validation(.InvalidFieldValue { field: "BYWEEKNO", value: "0" })
+            }
+            if wn < -53i8 || wn > 53i8 {
+                fail RRuleError.Validation(.InvalidFieldValueRange {
+                    field: "BYWEEKNO",
+                    value: "$wn",
+                    start_idx: "-53",
+                    end_idx: "53",
+                })
+            }
+        }
+    }
+
+    // 10. BYDAY ordinal checks (RFC 5545 §3.3.10)
+    for i in 0u64..r.by_weekday.len() {
+        if r.by_weekday[i] is .Nth(n, _) {
+            if n == 0i16 {
+                fail RRuleError.Validation(.InvalidFieldValue { field: "BYDAY", value: "0" })
+            }
+            if r.freq != .Yearly && r.freq != .Monthly {
+                fail RRuleError.Validation(.InvalidByDayNthWithFrequency {
+                    value: r.by_weekday[i].to_ical(),
+                    freq: r.freq,
+                })
+            }
+            if r.freq == .Yearly && r.by_week_no.len() > 0u64 {
+                fail RRuleError.Validation(.InvalidByDayNthWithByWeekNo {
+                    value: r.by_weekday[i].to_ical(),
+                })
+            }
+            let max_ord: i16 = if r.freq == .Monthly || (r.freq == .Yearly && r.by_month.len() > 0u64) { 5i16 } else { 53i16 }
+            if n < -max_ord || n > max_ord {
+                fail RRuleError.Validation(.InvalidFieldValueRangeWithFreq {
+                    field: "BYDAY",
+                    value: "$n",
+                    freq: r.freq,
+                    start_idx: "${-max_ord}",
+                    end_idx: "$max_ord",
+                })
+            }
+        }
+    }
+
+    // 11. BYHOUR: 0..=23
+    for i in 0u64..r.by_hour.len() {
+        let h: u8 = r.by_hour[i]
+        if h > 23u8 {
+            fail RRuleError.Validation(.InvalidFieldValueRange {
+                field: "BYHOUR",
+                value: "$h",
+                start_idx: "0",
+                end_idx: "23",
+            })
+        }
+    }
+
+    // 12. BYMINUTE: 0..=59
+    for i in 0u64..r.by_minute.len() {
+        let m: u8 = r.by_minute[i]
+        if m > 59u8 {
+            fail RRuleError.Validation(.InvalidFieldValueRange {
+                field: "BYMINUTE",
+                value: "$m",
+                start_idx: "0",
+                end_idx: "59",
+            })
+        }
+    }
+
+    // 13. BYSECOND: 0..=59
+    for i in 0u64..r.by_second.len() {
+        let s: u8 = r.by_second[i]
+        if s > 59u8 {
+            fail RRuleError.Validation(.InvalidFieldValueRange {
+                field: "BYSECOND",
+                value: "$s",
+                start_idx: "0",
+                end_idx: "59",
+            })
+        }
+    }
+
+    // 14. BYEASTER (extension): -366..=366, only YEARLY/MONTHLY/DAILY
+    if r.by_easter is .Some(e) {
+        if e < -366i16 || e > 366i16 {
+            fail RRuleError.Validation(.InvalidFieldValueRange {
+                field: "BYEASTER",
+                value: "$e",
+                start_idx: "-366",
+                end_idx: "366",
+            })
+        }
+        if !(r.freq is .Yearly | .Monthly | .Daily) {
+            fail RRuleError.Validation(.InvalidByRuleAndFrequency { by_rule: "BYEASTER", freq: r.freq })
+        }
+    }
+
+    // Build normalized spec (sorted & deduplicated)
+    let spec: RRule = normalize_spec(r)
+
+    // Finalize effective rule with DTSTART defaults
+    let pos_mday: Vec<i8> = []
+    let neg_mday: Vec<i8> = []
+    for i in 0u64..spec.by_month_day.len() {
+        let d: i8 = spec.by_month_day[i]
+        if d > 0i8 { pos_mday.push(d) } else if d < 0i8 { neg_mday.push(d) }
+    }
+
+    let eff_month: Vec<u8> = spec.by_month.clone()
+    let eff_weekday: Vec<NWeekday> = spec.by_weekday.clone()
+    let eff_hour: Vec<u8> = spec.by_hour.clone()
+    let eff_minute: Vec<u8> = spec.by_minute.clone()
+    let eff_second: Vec<u8> = spec.by_second.clone()
+
+    let has_day_rule: bool = spec.by_week_no.len() > 0u64
+        || spec.by_year_day.len() > 0u64
+        || pos_mday.len() > 0u64
+        || neg_mday.len() > 0u64
+        || eff_weekday.len() > 0u64
+        || spec.by_easter is .Some(_)
+
+    if !has_day_rule {
+        match spec.freq {
+            .Yearly => {
+                if eff_month.len() == 0u64 {
+                    eff_month.push(dt_start.month)
+                }
+                pos_mday.push(dt_start.day.to_i8())
+            }
+            .Monthly => {
+                pos_mday.push(dt_start.day.to_i8())
+            }
+            .Weekly => {
+                eff_weekday.push(.Every(dt_start.weekday()))
+            }
+            _ => {}
+        }
+    }
+
+    if eff_hour.len() == 0u64 && spec.freq < .Hourly {
+        eff_hour.push(dt_start.hour)
+    }
+    if eff_minute.len() == 0u64 && spec.freq < .Minutely {
+        eff_minute.push(dt_start.minute)
+    }
+    if eff_second.len() == 0u64 && spec.freq < .Secondly {
+        eff_second.push(dt_start.second)
+    }
+
+    // Verify a timeset can be generated
+    match spec.freq {
+        .Hourly => {
+            if eff_minute.len() == 0u64 && eff_second.len() == 0u64 {
+                fail RRuleError.Validation(.UnableToGenerateTimeset)
+            }
+        }
+        .Minutely => {
+            if eff_second.len() == 0u64 {
+                fail RRuleError.Validation(.UnableToGenerateTimeset)
+            }
+        }
+        .Secondly => {}
+        _ => {
+            if eff_hour.len() == 0u64 && eff_minute.len() == 0u64 && eff_second.len() == 0u64 {
+                fail RRuleError.Validation(.UnableToGenerateTimeset)
+            }
+        }
+    }
+
+    let eff = FinalizedRule {
+        freq: spec.freq,
+        interval: spec.interval,
+        count: spec.count,
+        until: spec.until.clone(),
+        week_start: spec.week_start,
+        by_set_pos: spec.by_set_pos.clone(),
+        by_month: eff_month,
+        by_month_day: pos_mday,
+        by_n_month_day: neg_mday,
+        by_year_day: spec.by_year_day.clone(),
+        by_week_no: spec.by_week_no.clone(),
+        by_weekday: eff_weekday,
+        by_hour: eff_hour,
+        by_minute: eff_minute,
+        by_second: eff_second,
+        by_easter: spec.by_easter,
+    }
+
+    ValidatedRRule { dt_start: dt_start.clone(), spec, effective: eff }
+}
+
+priv fn normalize_spec(r: RRule) -> RRule {
+    let by_set_pos: Vec<i32> = r.by_set_pos.clone()
+    by_set_pos.sort()
+    by_set_pos.dedup()
+
+    let by_month: Vec<u8> = r.by_month.clone()
+    by_month.sort()
+    by_month.dedup()
+
+    let by_month_day: Vec<i8> = r.by_month_day.clone()
+    by_month_day.sort()
+    by_month_day.dedup()
+
+    let by_year_day: Vec<i16> = r.by_year_day.clone()
+    by_year_day.sort()
+    by_year_day.dedup()
+
+    let by_week_no: Vec<i8> = r.by_week_no.clone()
+    by_week_no.sort()
+    by_week_no.dedup()
+
+    let by_weekday: Vec<NWeekday> = r.by_weekday.clone()
+    by_weekday.sort()
+    by_weekday.dedup()
+
+    let by_hour: Vec<u8> = r.by_hour.clone()
+    by_hour.sort()
+    by_hour.dedup()
+
+    let by_minute: Vec<u8> = r.by_minute.clone()
+    by_minute.sort()
+    by_minute.dedup()
+
+    let by_second: Vec<u8> = r.by_second.clone()
+    by_second.sort()
+    by_second.dedup()
+
+    RRule {
+        freq: r.freq,
+        interval: r.interval,
+        count: r.count,
+        until: r.until.clone(),
+        week_start: r.week_start,
+        by_set_pos,
+        by_month,
+        by_month_day,
+        by_year_day,
+        by_week_no,
+        by_weekday,
+        by_hour,
+        by_minute,
+        by_second,
+        by_easter: r.by_easter,
+    }
+}
