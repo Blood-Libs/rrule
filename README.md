@@ -1,7 +1,7 @@
 # rrule (Blood)
 
 <!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rrule@v0.1.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/rrule@v0.2.0` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
 <!-- blood-libs:install:end -->
 
 Pure-Blood iCalendar **RFC 5545** recurrence rule engine (`RRULE`, `EXRULE`, `RDATE`, `EXDATE`,
@@ -23,7 +23,7 @@ Pure-Blood iCalendar **RFC 5545** recurrence rule engine (`RRULE`, `EXRULE`, `RD
 Add via Blood package manager from a local path or Git repository:
 
 ```sh
-blood pkg add github:blood-libs/rrule@v0.1.0
+blood pkg add github:Blood-Libs/rrule@v0.2.0
 ```
 
 Or in `package.blood`:
@@ -148,24 +148,25 @@ blood lint
 ```
 
 <!-- blood-libs:benchmarks:start -->
-## Benchmarks (Blood `v0.0.26` vs Rust `1.101`)
+## Benchmarks (Blood `v0.0.26` / pkg `v0.2.0` vs Rust `1.101`)
 
-Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rrule-rs/rrule` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18275278854181473741`), ABBA interleaving, and `5×` liveness gates. Full harness and all 14 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `rrule-rs/rrule` 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (`18275278854181473741`), ABBA interleaving, and `5×` liveness gates. Full harness and all 22 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
 
 **Workload:** Parse 36 RFC 5545 `RRuleSet` definitions (UTC + `America/New_York`, `Europe/Berlin`, `America/Sao_Paulo` DST, `EXDATE`/`RDATE`, `BYSETPOS`, `BYWEEKNO`) and materialize up to 200 occurrences each.
 
 | Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
 |---|---:|---:|---|
-| **Native x86_64 speed** (median, 15 ABBA) | 2.334 ms/call | 1.854 ms/call | Rust 1.26× faster |
-| **Native Peak RSS** (`/usr/bin/time -v`) | 2212 KiB | 5160 KiB | -57% |
-| **Native ELF binary** (stripped release) | 396.1 KiB | 3285.4 KiB | -88% |
-| **Release build time** (cold) | 5.4s | 13.0s | 2.4× faster Blood build |
-| **WASM32 speed** (Node V8, 0 host imports) | 4.799 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
-| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 291.4 KiB / **92.5 KiB** | N/A | Freestanding Blood only |
-| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 178.0 KiB / **67.9 KiB** | N/A | Freestanding Blood only |
-| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=68 executed=68 passed=68 failed=0 skipped=0 refused=0` (2.35s) | — | 0 failed, 0 refused |
+| **Native x86_64 speed** (median, 15 ABBA) | 0.527 ms/call | 1.900 ms/call | **Blood 3.60× faster** |
+| **`v0.1.0` → `v0.2.0` speedup** | `2.334 ms` → **`0.527 ms`** | — | **4.43× faster** (4.60× in WASM) |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1884 KiB | 5136 KiB | -63% |
+| **Native ELF binary** (stripped release) | 416.1 KiB | 3285.4 KiB | -87% |
+| **Release build time** (cold) | 4.3s | 13.0s | 3.0× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 1.044 ms/call | N/A (not freestanding) | Only Blood runs freestanding |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 291.4 KiB / **93.1 KiB** | N/A | Freestanding Blood only |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 179.8 KiB / **68.2 KiB** | N/A | Freestanding Blood only |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=72 executed=72 passed=72 failed=0 skipped=0 refused=0` (2.52s) | — | 0 failed, 0 refused |
 
-> **Honest note:** Blood is within 1.26× of Rust natively with 88% smaller binary (`396 KiB` vs `3.28 MB`) and 57% lower RSS, and runs 100% freestanding in WASM32 (`67.9 KiB` Oz gz, 0 host imports). Rust `rrule` pulls 11 `wasm-bindgen` host imports (`Date::getTimezoneOffset`) via `chrono`.
+> **Honest note:** In `v0.2.0`, zero-alloc `TzKind.Builtin(u8)`, a 32-byte `Copy` `TzYearCache`, and stack `BitSet384` delivered a **4.43× speedup** (`2.334 ms` → `0.527 ms`), putting Blood **3.60× faster than Rust natively** with 87% smaller ELF (`416 KiB` vs `3.28 MB`) and 63% lower RSS, plus freestanding WASM32 (`68.2 KiB` Oz gz, `0` imports vs Rust's 11 `wasm-bindgen` imports).
 <!-- blood-libs:benchmarks:end -->
 
 ## License & Credits
