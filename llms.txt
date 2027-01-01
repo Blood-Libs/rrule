@@ -1,0 +1,32 @@
+# rrule (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database
+
+- Version: v0.2.0
+- Package name: rrule
+- Install: `blood pkg add github:Blood-Libs/rrule@v0.2.0`
+- License: Apache-2.0
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Parsers & Compilers
+- Repository: https://github.com/Blood-Libs/rrule
+- Docs: https://blood-libs.github.io/rrule/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.527 ms vs Rust 1.900 ms (3.60x Rust/Blood)
+- WASM32: Blood 1.044 ms (Rust N/A freestanding)
+- Native ELF: Blood 416.1 KiB vs Rust 3285.4 KiB (-87%)
+- Peak RSS: Blood 1884 KiB vs Rust 5136 KiB (-63%)
+
+## Modules (11 source files, 7511 LOC, 11 pub fn)
+- `src/cal_tables.blood` (150 LOC, 0 pub fn, 0 pub types)
+- `src/datetime.blood` (446 LOC, 6 pub fn, 1 pub types)
+- `src/error.blood` (149 LOC, 0 pub fn, 3 pub types)
+- `src/iter.blood` (1319 LOC, 0 pub fn, 3 pub types)
+- `src/lib.blood` (15 LOC, 2 pub fn, 0 pub types)
+- `src/parser.blood` (773 LOC, 1 pub fn, 0 pub types)
+- `src/rrule.blood` (260 LOC, 0 pub fn, 2 pub types)
+- `src/rruleset.blood` (675 LOC, 0 pub fn, 2 pub types)
+- `src/types.blood` (294 LOC, 0 pub fn, 4 pub types)
+- `src/tz.blood` (1602 LOC, 1 pub fn, 3 pub types)
+- `src/validator.blood` (394 LOC, 1 pub fn, 2 pub types)

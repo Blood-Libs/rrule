@@ -1,0 +1,277 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>rrule | Blood-Libs Pure Blood Library</title>
+  <meta name="description" content="rrule (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database">
+  <link rel="canonical" href="https://blood-libs.github.io/rrule/">
+  <link rel="icon" type="image/svg+xml" href="./favicon.svg">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Blood-Libs">
+  <meta property="og:title" content="rrule | Blood-Libs Pure Blood Library">
+  <meta property="og:description" content="rrule (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database">
+  <meta property="og:url" content="https://blood-libs.github.io/rrule/">
+  <meta name="twitter:card" content="summary">
+  <meta name="twitter:title" content="rrule | Blood-Libs Pure Blood Library">
+  <meta name="twitter:description" content="rrule (v0.2.0): Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database">
+  <script>(function(){try{var t=localStorage.getItem("blood-libs-theme");if(!t){t=window.matchMedia&&window.matchMedia("(prefers-color-scheme: dark)").matches?"dark":"light";}document.documentElement.setAttribute("data-theme",t);}catch(e){}})();</script>
+  <link rel="stylesheet" href="./style.css">
+  <script type="application/ld+json">{"@context": "https://schema.org", "@type": "SoftwareSourceCode", "name": "rrule", "description": "Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database", "version": "v0.2.0", "programmingLanguage": "Blood", "codeRepository": "https://github.com/Blood-Libs/rrule", "url": "https://blood-libs.github.io/rrule/", "license": "https://opensource.org/licenses/Apache-2.0", "keywords": ["blood", "blood-lang", "icalendar", "rfc5545", "rrule", "wasm32", "zero-unsafe"], "dateModified": "2026-12-31"}</script>
+</head>
+<body>
+  <a class="skip-link" href="#main">Skip to content</a>
+  <div id="live-status" class="sr-only" aria-live="polite"></div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <div class="brand-group">
+        <a class="brand" href="../"><svg class="brand-mark" viewBox="0 0 32 32" width="22" height="22" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#161513"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 1 1 7.5 17.5 Z" fill="#9E1B24"/><path d="M16 5.5 L24.5 17.5 A8.8 8.8 0 0 1 16 26.3 Z" fill="#C9333E"/><path d="M16 11 L20 17.2 A4.2 4.2 0 0 1 16 21.8 Z" fill="#F7F6F3" fill-opacity="0.22"/></svg><span>Blood-Libs</span></a>
+        <span class="crumb-sep" aria-hidden="true">/</span><span class="crumb-current">rrule</span>
+      </div>
+      <nav class="site-nav" id="site-nav" aria-label="Primary">
+        <a href="#install">Install</a><a href="#benchmarks">Benchmarks</a><a href="#documentation">Docs</a><a href="#api">API</a><a href="#changelog">Changelog</a><a href="https://github.com/Blood-Libs/rrule" rel="noopener">GitHub</a>
+      </nav>
+      <div class="header-actions">
+        <button type="button" class="icon-btn" id="theme-toggle" aria-label="Switch to dark theme">
+          <span class="theme-label">Dark</span>
+        </button>
+        <button type="button" class="icon-btn menu-toggle" id="menu-toggle" aria-expanded="false" aria-controls="site-nav" aria-label="Toggle navigation menu">
+          Menu
+        </button>
+      </div>
+    </div>
+  </header>
+  <main id="main">
+    
+    <section class="masthead">
+      <div class="container">
+        <h1>rrule</h1>
+        <p class="masthead-sub">Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) RFC 5545 iCalendar recurrence engine with pure TZif/IANA DST database</p>
+        <div class="meta-line"><span>Version <strong class="mono">v0.2.0</strong></span><span>License <strong>Apache-2.0</strong></span><span>Purity <strong class="mono">caps: []</strong>, 0 unsafe</span><span>Target <strong class="mono">wasm32-unknown-unknown</strong></span><span>Tests <strong class="tnum">72/72 native passed</strong> (2.52s)</span><span>Upstream <strong>rrule-rs/rrule 0.14.0</strong></span></div>
+        <div class="cta-row">
+          <a class="btn-primary" href="https://github.com/Blood-Libs/rrule" rel="noopener">View source on GitHub</a>
+          <a class="btn-quiet" href="https://github.com/Blood-Libs/rrule/releases/tag/v0.2.0" rel="noopener">Release v0.2.0</a>
+          <a class="btn-quiet" href="../benchmarks/">All benchmarks</a>
+        </div>
+      </div>
+    </section>
+
+    <div class="container">
+      <section class="section" id="install">
+        <h2>Install</h2>
+        <p class="section-lead">Requires Blood <span class="mono">v0.0.26</span>. Core library declares <span class="mono">caps: []</span> and uses zero <span class="mono">unsafe</span> blocks.</p>
+        <div class="install-grid">
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">CLI (blood pkg add)</span>
+              <button type="button" class="copy-btn" data-copy="install-cmd" aria-label="Copy install command">Copy</button>
+            </div>
+            <pre><code id="install-cmd"><span class="tok-kw">blood</span> <span class="tok-kw">pkg</span> <span class="tok-kw">add</span> github:Blood-Libs/rrule@v0.2.0</code></pre>
+          </div>
+          <div class="copy-block">
+            <div class="copy-head">
+              <span class="mono">package.blood</span>
+              <button type="button" class="copy-btn" data-copy="pkg-blood-snip" aria-label="Copy package.blood snippet">Copy</button>
+            </div>
+            <pre><code id="pkg-blood-snip"><span class="tok-kw">Package</span> {
+    name: <span class="tok-str">&quot;my_app&quot;</span>
+    src: <span class="tok-str">&quot;.&quot;</span>
+    deps: [<span class="tok-kw">Dep</span> { name: <span class="tok-str">&quot;rrule&quot;</span>, caps: [] }]
+    caps: []
+}</code></pre>
+          </div>
+        </div>
+      </section>
+
+      
+        <section class="section" id="benchmarks">
+          <h2>Benchmarks vs Rust 1.101</h2>
+          <p class="section-lead">Measured on AMD Ryzen 9 9950X3D (Ubuntu 24.04, Blood v0.0.26, rustc 1.101.0) with deterministic fixtures and exact FNV-1a parity checksums. Full suite in <a href="../benchmarks/">Blood-Libs Benchmarks</a>.</p>
+          <div class="bench-grid">
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native x86_64 latency</span>
+                <span class="bench-verdict is-blood">Blood 3.60x faster</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:27.7%"></div></div><span class="bar-val">0.527 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">1.900 ms</span></div>
+              <p class="bench-note">64 iters per sample, 15 ABBA rounds, lower is faster.</p>
+            </div>
+            
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">WASM32 freestanding (0 imports)</span>
+                <span class="bench-verdict is-blood">Blood compiles</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:100%"></div></div><span class="bar-val">1.044 ms</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:0%"></div></div><span class="bar-val">N/A</span></div>
+              <p class="bench-note">wasm32 module has 11 host import(s): __wbindgen_externref_xform__.__wbindgen_externref_statics_end, __wbindgen_placeholder__.__wbindgen_object_drop_ref, __wbindgen_placeholder__.__wbindgen_describe, __wbindgen_placeholder__.__wbindgen_describe_generic_import, __wbindgen_placeholder__.__wbg_getTimezoneOffset_31cc786c3d5314fe</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native ELF binary size</span>
+                <span class="bench-verdict is-blood">-87% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:12.7%"></div></div><span class="bar-val">416.1 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">3285.4 KiB</span></div>
+              <p class="bench-note">WASM Oz gzip: <strong>68.2 KiB</strong> (Rust N/A freestanding)</p>
+            </div>
+            <div class="bench-panel">
+              <div class="bench-panel-head">
+                <span class="bench-panel-title">Native peak RSS</span>
+                <span class="bench-verdict is-blood">-63% vs Rust</span>
+              </div>
+              <div class="bar-row"><span class="bar-label">Blood</span><div class="bar-track"><div class="bar-fill blood" style="width:36.7%"></div></div><span class="bar-val">1884 KiB</span></div>
+              <div class="bar-row"><span class="bar-label">Rust</span><div class="bar-track"><div class="bar-fill rust" style="width:100.0%"></div></div><span class="bar-val">5136 KiB</span></div>
+              <p class="bench-note">Measured with default overflow traps enabled in Blood.</p>
+            </div>
+          </div>
+          
+            <div class="caveat-box">
+              <strong>Wave 1 optimization history (v0.1.0 to v0.2.0)</strong>
+              <p class="tnum">Native: 2.334 ms to 0.527 ms (<strong>4.43x faster</strong>) | WASM: 4.799 ms to 1.044 ms (<strong>4.60x faster</strong>) | Peak RSS: 2212 KiB to 1884 KiB.</p>
+            </div>
+          <div class="verify-box">
+            <div><span class="verify-label">Fixture size</span><span class="verify-val">3874 bytes</span></div>
+            <div><span class="verify-label">FNV-1a parity checksum</span><span class="verify-val">18275278854181473741</span></div>
+            <div><span class="verify-label">5x liveness scaling</span><span class="verify-val">Blood 5.09x / Rust 5.13x</span></div>
+            <div style="grid-column: 1 / -1;"><span class="verify-label">Fixture SHA-256</span><span class="verify-val">fbd77d2619102801c202074274f5ed3dcee040b311dfcebb068500bc28f20f0c</span></div>
+          </div>
+          <div class="caveat-box"><strong>Methodology note</strong><p>In <code>v0.2.0</code>, zero-alloc <code>TzKind.Builtin(u8)</code>, a 32-byte <code>Copy</code> <code>TzYearCache</code>, and stack <code>BitSet384</code> delivered a <strong>4.43× speedup</strong> (<code>2.334 ms</code> → <code>0.527 ms</code>), putting Blood <strong>3.60× faster than Rust natively</strong> with 87% smaller ELF (<code>416 KiB</code> vs <code>3.28 MB</code>) and 63% lower RSS, plus freestanding WASM32 (<code>68.2 KiB</code> Oz gz, <code>0</code> imports vs Rust&#x27;s 11 <code>wasm-bindgen</code> imports).</p></div>
+        </section>
+
+      <section class="section" id="documentation">
+        <h2>Documentation</h2>
+        <div class="prose"><p>Pure-Blood iCalendar <strong>RFC 5545</strong> recurrence rule engine (<code>RRULE</code>, <code>EXRULE</code>, <code>RDATE</code>, <code>EXDATE</code>, <code>RRuleSet</code>) for <strong>Blood v0.0.26</strong>, ported from <a href="https://github.com/rrule-rs/rrule" rel="noopener"><code>rrule-rs/rrule</code></a> (Apache-2.0).</p>
+<ul><li><strong><code>caps: []</code> &amp; <code>0 unsafe</code></strong>: 100% pure library with zero I/O, zero FFI, and zero runtime dependencies (only <code>pkg/verify</code> in <code>test_deps</code>).</li><li><strong>Target portability</strong>: works identically on native, Blood VM (<code>--engine vm</code>), and <code>wasm32-unknown-unknown</code>.</li><li><strong>Zero-regex hand-written parser</strong>: strict RFC 5545 §3.1 line unfolding, typed errors (<code>fails { RRuleError }</code>), and faithful string round-trip serialization.</li><li><strong>Full timezone &amp; DST support without host syscalls</strong>: UTC, floating time, fixed offsets, built-in IANA registry (with historical + modern DST transition regimes), arbitrary POSIX TZ strings (<code>Tz.from_posix</code>), and pure RFC 8536/9636 TZif v1–v4 binary parsing (<code>Tz.from_tzif</code>).</li></ul>
+<h2 id="doc-installation">Installation<a class="heading-anchor" href="#doc-installation" aria-label="Link to section">#</a></h2>
+<p>Add via Blood package manager from a local path or Git repository:</p>
+<div class="copy-block"><div class="copy-head"><span class="mono">sh</span><button type="button" class="copy-btn" data-copy="doc-code-1" aria-label="Copy sh snippet">Copy</button></div><pre><code id="doc-code-1"><span class="tok-kw">blood</span> <span class="tok-kw">pkg</span> <span class="tok-kw">add</span> github:Blood-Libs/rrule@v0.2.0</code></pre></div>
+<p>Or in <code>package.blood</code>:</p>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-2" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-2"><span class="tok-kw">Package</span> {
+    name: <span class="tok-str">&quot;my-calendar&quot;</span>
+    deps: [
+        <span class="tok-kw">Dep</span> { name: <span class="tok-str">&quot;rrule&quot;</span>, source: .Git { url: <span class="tok-str">&quot;https://github.com/blood-libs/rrule.git&quot;</span>, tag: <span class="tok-str">&quot;v0.1.0&quot;</span> } }
+    ]
+}</code></pre></div>
+<h2 id="doc-quick-start">Quick Start<a class="heading-anchor" href="#doc-quick-start" aria-label="Link to section">#</a></h2>
+<h3 id="doc-parsing-and-iterating-an-rruleset">Parsing and iterating an <code>RRuleSet</code><a class="heading-anchor" href="#doc-parsing-and-iterating-an-rruleset" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-3" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-3">namespace example
+
+test <span class="tok-str">&quot;last business day of each month&quot;</span> {
+    <span class="tok-kw">let</span> set: rrule.RRuleSet = rrule.RRuleSet.parse(
+        <span class="tok-str">&quot;DTSTART;TZID=America/New_York:20240101T090000\nRRULE:FREQ=MONTHLY;COUNT=4;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1&quot;</span>
+    )?
+    <span class="tok-kw">let</span> res: rrule.RRuleResult = set.all(<span class="tok-num">100u64</span>)
+    <span class="tok-kw">assert</span> res.dates.len() == <span class="tok-num">4u64</span>
+    <span class="tok-kw">assert</span> !res.limited
+    <span class="tok-kw">assert</span> res.dates[<span class="tok-num">0u64</span>].to_rfc3339_offset() == <span class="tok-str">&quot;2024-01-31T09:00:00-05:00&quot;</span>
+    <span class="tok-kw">assert</span> res.dates[<span class="tok-num">1u64</span>].to_rfc3339_offset() == <span class="tok-str">&quot;2024-02-29T09:00:00-05:00&quot;</span>
+    <span class="tok-kw">assert</span> res.dates[<span class="tok-num">2u64</span>].to_rfc3339_offset() == <span class="tok-str">&quot;2024-03-29T09:00:00-04:00&quot;</span>
+    <span class="tok-kw">assert</span> res.dates[<span class="tok-num">3u64</span>].to_rfc3339_offset() == <span class="tok-str">&quot;2024-04-30T09:00:00-04:00&quot;</span>
+}</code></pre></div>
+<h3 id="doc-building-programmatically-querying-between-after-before-for">Building programmatically &amp; querying (<code>between</code>, <code>after</code>, <code>before</code>, <code>for</code>)<a class="heading-anchor" href="#doc-building-programmatically-querying-between-after-before-for" aria-label="Link to section">#</a></h3>
+<div class="copy-block"><div class="copy-head"><span class="mono">blood</span><button type="button" class="copy-btn" data-copy="doc-code-4" aria-label="Copy blood snippet">Copy</button></div><pre><code id="doc-code-4">namespace example
+
+test <span class="tok-str">&quot;programmatic builder and range queries&quot;</span> {
+    <span class="tok-kw">let</span> start: rrule.DateTime = rrule.DateTime.utc(<span class="tok-num">2024i32</span>, <span class="tok-num">1u8</span>, <span class="tok-num">1u8</span>, <span class="tok-num">9u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>)?
+    <span class="tok-kw">let</span> rule: rrule.ValidatedRRule = rrule.RRule.new(.Weekly)
+        .with_interval(<span class="tok-num">2u16</span>)
+        .with_count(<span class="tok-num">6u32</span>)
+        .with_week_start(.Sun)
+        .with_by_weekday([.Every(.Mon), .Every(.Fri)])
+        .validate(start)?
+
+    <span class="tok-kw">let</span> set: rrule.RRuleSet = rrule.RRuleSet.new(start)
+        .add_rrule(move rule)
+        .add_exdate(rrule.DateTime.utc(<span class="tok-num">2024i32</span>, <span class="tok-num">1u8</span>, <span class="tok-num">5u8</span>, <span class="tok-num">9u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>)?)
+
+    <span class="tok-kw">let</span> lo: rrule.DateTime = rrule.DateTime.utc(<span class="tok-num">2024i32</span>, <span class="tok-num">1u8</span>, <span class="tok-num">1u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>)?
+    <span class="tok-kw">let</span> hi: rrule.DateTime = rrule.DateTime.utc(<span class="tok-num">2024i32</span>, <span class="tok-num">1u8</span>, <span class="tok-num">20u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>, <span class="tok-num">0u8</span>)?
+    <span class="tok-kw">let</span> window: <span class="tok-type">Vec</span>&lt;rrule.DateTime&gt; = set.between(lo, hi, <span class="tok-kw">true</span>)
+    <span class="tok-kw">assert</span> window.len() == <span class="tok-num">3u64</span>
+
+    <span class="tok-com">// Pull occurrences lazily with `std.Iter&lt;DateTime&gt;`</span>
+    <span class="tok-kw">for</span> dt <span class="tok-kw">in</span> set.iter() {
+        <span class="tok-kw">let</span> _iso: <span class="tok-type">str</span> = dt.to_rfc3339()
+    }
+}</code></pre></div>
+<h2 id="doc-rfc-5545-upstream-rrule-rs-parity-table">RFC 5545 &amp; Upstream <code>rrule-rs</code> Parity Table<a class="heading-anchor" href="#doc-rfc-5545-upstream-rrule-rs-parity-table" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>Feature</th><th>RFC 5545</th><th><code>rrule-rs</code> (<code>0.14.0</code>)</th><th><code>rrule</code> (Blood)</th><th>Notes</th></tr></thead><tbody><tr><td><code>FREQ</code> (<code>YEARLY</code>..<code>SECONDLY</code>, all 7)</td><td>§3.3.10</td><td>Full</td><td>Full</td><td>Exact civil calendar (<code>std.time</code> Neri-Schneider arithmetic, <code>-10000..=10000</code>)</td></tr><tr><td><code>INTERVAL</code></td><td>§3.3.10</td><td>Full</td><td>Full</td><td>Rejects <code>INTERVAL=0</code></td></tr><tr><td><code>COUNT</code> &amp; <code>UNTIL</code></td><td>§3.3.10</td><td>Partial</td><td><strong>Full</strong></td><td>Enforces RFC 5545 mutual exclusion (<code>COUNT</code> + <code>UNTIL</code> rejected)</td></tr><tr><td><code>WKST</code> (<code>MO</code>..<code>SU</code>)</td><td>§3.3.10</td><td>Full</td><td>Full</td><td>Affects <code>WEEKLY</code> periods and <code>BYWEEKNO</code></td></tr><tr><td><code>BYMONTH</code> (<code>1..=12</code>)</td><td>§3.3.10</td><td>Full</td><td>Full</td><td>Sorted &amp; deduplicated</td></tr><tr><td><code>BYMONTHDAY</code> (<code>-31..-1</code>, <code>1..31</code>)</td><td>§3.3.10</td><td>Full (lost <code>-N</code> on Display)</td><td><strong>Full</strong></td><td>Preserves negative values on serialization round-trip</td></tr><tr><td><code>BYYEARDAY</code> (<code>-366..-1</code>, <code>1..366</code>)</td><td>§3.3.10</td><td>Full</td><td>Full</td><td>Leap-year aware (<code>366</code> / <code>-366</code>)</td></tr><tr><td><code>BYWEEKNO</code> (<code>-53..-1</code>, <code>1..53</code>)</td><td>§3.3.10</td><td>Full (Jan spillover bug)</td><td><strong>Full</strong></td><td>Fixes previous-year spillover length calculation</td></tr><tr><td><code>BYDAY</code> (plain + ordinals <code>2MO</code>, <code>-1FR</code>, <code>1SU</code>)</td><td>§3.3.10</td><td>Partial (<code>1MO</code>-&gt;<code>MO</code>, no union)</td><td><strong>Full</strong></td><td>Preserves <code>1MO</code> vs <code>MO</code>; supports mixed plain+ordinal union and <code>-5MO</code></td></tr><tr><td><code>BYHOUR</code>, <code>BYMINUTE</code>, <code>BYSECOND</code></td><td>§3.3.10</td><td>Full</td><td>Full</td><td>O(1)-memory cyclic-group loop detection for unreachable intervals</td></tr><tr><td><code>BYSETPOS</code> (<code>-366..-1</code>, <code>1..366</code>)</td><td>§3.3.10</td><td>Full</td><td><strong>Full</strong></td><td>Exact integer math (no float floor); validated before default fill</td></tr><tr><td><code>BYEASTER</code> (extension)</td><td>Non-RFC</td><td>Feature-gated</td><td>Full</td><td>Always available via Gauss/Meeus algorithm</td></tr><tr><td><code>DTSTART</code>, <code>RDATE</code>, <code>EXDATE</code>, <code>EXRULE</code></td><td>§3.8.5</td><td>Full (<code>exrule</code> feature)</td><td><strong>Full</strong></td><td>Always enabled; CRLF + RFC 5545 §3.1 line unfolding + quoted params</td></tr><tr><td><code>RRuleSet</code> k-way merge</td><td>§3.8.5</td><td>Merge (allows dups)</td><td><strong>Full</strong></td><td>Strictly ascending, deduplicated merge subtracting <code>EXDATE</code> &amp; <code>EXRULE</code> with O(1) per-rule memory</td></tr><tr><td>Operations: <code>all</code>, <code>between</code>, <code>after</code>, <code>before</code>, <code>iter</code></td><td>—</td><td><code>all</code>, <code>after</code>/<code>before</code> filters</td><td><strong>Full</strong></td><td>Both point queries (<code>after</code>/<code>before</code>/<code>between</code>) and builder filters (<code>with_after</code>/<code>with_before</code>) + <code>std.Iter&lt;DateTime&gt;</code></td></tr><tr><td>Timezones &amp; DST</td><td>§3.3.5</td><td><code>chrono-tz</code> + system <code>Local</code></td><td><strong>Full</strong></td><td>UTC, Floating, FixedOffset, built-in IANA DB (100+ zones w/ historical regimes), POSIX TZ, pure TZif v1–v4 binary parser</td></tr><tr><td><code>RDATE;VALUE=PERIOD</code></td><td>§3.8.5.2</td><td>Not supported</td><td>Not supported</td><td>Documented limitation (same as upstream)</td></tr><tr><td>Serde / CLI binary</td><td>—</td><td>Optional features</td><td>N/A</td><td>Pure library package (<code>caps: []</code>)</td></tr></tbody></table></div>
+<h2 id="doc-known-limitations">Known Limitations<a class="heading-anchor" href="#doc-known-limitations" aria-label="Link to section">#</a></h2>
+<ul><li><strong><code>RDATE;VALUE=PERIOD</code>:</strong> Explicit duration/end-time period values in <code>RDATE</code> are not parsed (matches upstream <code>rrule-rs</code>).</li><li><strong>Built-in IANA coverage:</strong> The zero-I/O built-in registry covers ~120 widely used IANA zones and legacy aliases with accurate historical (e.g., US pre-2007 vs 2007+, EU 1981–1995 vs 1996+, Brazil historical vs post-2019) and modern DST transition rules. For obscure historical transitions or unlisted zones, callers can construct a <code>Tz</code> directly from a POSIX TZ string (<code>Tz.from_posix</code>) or any standard zoneinfo TZif v1–v4 binary payload (<code>Tz.from_tzif</code>) without leaving <code>caps: []</code>.</li><li><strong>Host system <code>Local</code> timezone:</strong> Because <code>rrule</code> is strictly <code>caps: []</code> (zero I/O and <code>wasm32-unknown-unknown</code> compatible), <code>Tz.local()</code> aliases RFC 5545 floating wall-clock time (<code>Tz.floating()</code>) rather than querying OS environment/files.</li></ul>
+<h2 id="doc-architecture">Architecture<a class="heading-anchor" href="#doc-architecture" aria-label="Link to section">#</a></h2>
+<div class="table-wrap"><table><thead><tr><th>File</th><th>Responsibility</th></tr></thead><tbody><tr><td><code>src/error.blood</code></td><td>Typed <code>RRuleError</code>, <code>ParseError</code>, and <code>ValidationError</code> enums</td></tr><tr><td><code>src/types.blood</code></td><td><code>Frequency</code>, <code>Weekday</code>, <code>NWeekday</code>, <code>TimeOfDay</code>, strict ASCII scanners</td></tr><tr><td><code>src/tz.blood</code></td><td>Pure <code>Tz</code>, <code>ZoneInfo</code>, <code>LocalResolve</code>, POSIX TZ evaluator, TZif v1–v4 decoder, built-in IANA DB</td></tr><tr><td><code>src/datetime.blood</code></td><td>Zoned <code>DateTime</code>, proleptic Gregorian helpers, strict &amp; DST-lenient constructors, RFC 3339 / iCalendar formatters</td></tr><tr><td><code>src/rrule.blood</code></td><td><code>RRule</code>, <code>ValidatedRRule</code>, fluent builder API, RFC 5545 serializer</td></tr><tr><td><code>src/validator.blood</code></td><td>RFC 5545 §3.3.10 semantic validation &amp; <code>DTSTART</code> finalization</td></tr><tr><td><code>src/parser.blood</code></td><td>Zero-regex RFC 5545 content-line parser, line unfolder, parameter parser</td></tr><tr><td><code>src/iter.blood</code></td><td><code>YearInfo</code>, <code>MonthInfo</code>, <code>CounterDate</code>, <code>BYSETPOS</code>, Gauss Easter, <code>RRuleIter</code> (<code>std.Iter&lt;DateTime&gt;</code>)</td></tr><tr><td><code>src/rruleset.blood</code></td><td><code>RRuleSet</code>, <code>RRuleSetIter</code> (sorted deduplicated k-way merge), <code>all</code>/<code>between</code>/<code>after</code>/<code>before</code></td></tr><tr><td><code>src/lib.blood</code></td><td>Top-level <code>parse_rule</code> and <code>parse_set</code> convenience functions</td></tr></tbody></table></div>
+<h2 id="doc-running-checks-tests">Running Checks &amp; Tests<a class="heading-anchor" href="#doc-running-checks-tests" aria-label="Link to section">#</a></h2>
+<div class="copy-block"><div class="copy-head"><span class="mono">sh</span><button type="button" class="copy-btn" data-copy="doc-code-5" aria-label="Copy sh snippet">Copy</button></div><pre><code id="doc-code-5"><span class="tok-kw">blood</span> <span class="tok-kw">check</span>
+<span class="tok-kw">blood</span> <span class="tok-kw">test</span> --engine vm
+<span class="tok-kw">blood</span> <span class="tok-kw">lint</span></code></pre></div>
+<h2 id="doc-benchmarks-blood-v0026-pkg-v020-vs-rust-1101">Benchmarks (Blood <code>v0.0.26</code> / pkg <code>v0.2.0</code> vs Rust <code>1.101</code>)<a class="heading-anchor" href="#doc-benchmarks-blood-v0026-pkg-v020-vs-rust-1101" aria-label="Link to section">#</a></h2>
+<p>Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/<code>wasm-ld</code> 18.1.3, <code>rustc 1.101.0</code>, Node.js v22.24.0 V8, <code>wasm-opt</code> 108, <code>gzip -9 -n</code>) against <code>rrule-rs/rrule</code> 0.14.0 using identical fixtures, identical FNV-1a 64-bit output checksums (<code>18275278854181473741</code>), ABBA interleaving, and <code>5×</code> liveness gates. Full harness and all 100 libraries: <a href="../benchmarks/"><code>Blood-Libs/benchmarks</code></a>.</p>
+<p><strong>Workload:</strong> Parse 36 RFC 5545 <code>RRuleSet</code> definitions (UTC + <code>America/New_York</code>, <code>Europe/Berlin</code>, <code>America/Sao_Paulo</code> DST, <code>EXDATE</code>/<code>RDATE</code>, <code>BYSETPOS</code>, <code>BYWEEKNO</code>) and materialize up to 200 occurrences each.</p>
+<div class="table-wrap"><table><thead><tr><th>Metric</th><th class="num">Blood <code>v0.0.26</code> (<code>0 unsafe</code>)</th><th class="num">Rust <code>1.101</code> (<code>lto=fat</code>)</th><th>Comparison</th></tr></thead><tbody><tr><td><strong>Native x86_64 speed</strong> (median, 15 ABBA)</td><td class="num">0.527 ms/call</td><td class="num">1.900 ms/call</td><td><strong>Blood 3.60× faster</strong></td></tr><tr><td><strong><code>v0.1.0</code> → <code>v0.2.0</code> speedup</strong></td><td class="num"><code>2.334 ms</code> → <strong><code>0.527 ms</code></strong></td><td class="num">—</td><td><strong>4.43× faster</strong> (4.60× in WASM)</td></tr><tr><td><strong>Native Peak RSS</strong> (<code>/usr/bin/time -v</code>)</td><td class="num">1884 KiB</td><td class="num">5136 KiB</td><td>-63%</td></tr><tr><td><strong>Native ELF binary</strong> (stripped release)</td><td class="num">416.1 KiB</td><td class="num">3285.4 KiB</td><td>-87%</td></tr><tr><td><strong>Release build time</strong> (cold)</td><td class="num">4.3s</td><td class="num">13.0s</td><td>3.0× faster Blood build</td></tr><tr><td><strong>WASM32 speed</strong> (Node V8, 0 host imports)</td><td class="num">1.044 ms/call</td><td class="num">N/A (not freestanding)</td><td>Only Blood runs freestanding</td></tr><tr><td><strong>WASM32 <code>speed</code> size</strong> (raw / <code>gzip -9 -n</code>)</td><td class="num">291.4 KiB / <strong>93.1 KiB</strong></td><td class="num">N/A</td><td>Freestanding Blood only</td></tr><tr><td><strong>WASM32 <code>size + wasm-opt -Oz</code></strong> (raw / gz)</td><td class="num">179.8 KiB / <strong>68.2 KiB</strong></td><td class="num">N/A</td><td>Freestanding Blood only</td></tr><tr><td><strong>Native LLVM test suite</strong> (<code>--engine native</code>)</td><td class="num"><code>ok listed=0 picked=72 executed=72 passed=72 failed=0 skipped=0 refused=0</code> (2.52s)</td><td class="num">—</td><td>0 failed, 0 refused</td></tr></tbody></table></div>
+<blockquote><p><strong>Honest note:</strong> In <code>v0.2.0</code>, zero-alloc <code>TzKind.Builtin(u8)</code>, a 32-byte <code>Copy</code> <code>TzYearCache</code>, and stack <code>BitSet384</code> delivered a <strong>4.43× speedup</strong> (<code>2.334 ms</code> → <code>0.527 ms</code>), putting Blood <strong>3.60× faster than Rust natively</strong> with 87% smaller ELF (<code>416 KiB</code> vs <code>3.28 MB</code>) and 63% lower RSS, plus freestanding WASM32 (<code>68.2 KiB</code> Oz gz, <code>0</code> imports vs Rust&#x27;s 11 <code>wasm-bindgen</code> imports).</p></blockquote>
+<h2 id="doc-license-credits">License &amp; Credits<a class="heading-anchor" href="#doc-license-credits" aria-label="Link to section">#</a></h2>
+<p>Licensed under the <strong>Apache License, Version 2.0</strong> (<a href="https://github.com/Blood-Libs/rrule/blob/main/LICENSE" rel="noopener"><code>LICENSE</code></a>). See <a href="https://github.com/Blood-Libs/rrule/blob/main/NOTICE.md" rel="noopener"><code>NOTICE.md</code></a> for upstream <code>rrule-rs/rrule</code> attribution and copyright notices.</p></div>
+      </section>
+
+      
+    <section class="section" id="api">
+      <h2>API &amp; Modules</h2>
+      <p class="section-lead">16 Blood files, 7,511 LOC, 11 public functions, and 20 public types/constants extracted directly from <span class="mono">main</span>.</p>
+      <p class="section-lead" style="margin-top:-0.5rem;">Declared dependencies: <span class="mono">verify</span> (Blood package source).</p>
+      <div class="toolbar">
+        <div class="field field-search">
+          <label for="mod-search">Filter modules and symbols</label>
+          <input id="mod-search" class="input" type="search" placeholder="Search file path, pub fn, struct, enum..." autocomplete="off">
+        </div>
+      </div>
+      <div class="results-bar">
+        <span id="mod-count">Showing 15 of 15 files</span>
+      </div>
+      <div class="module-list" id="mod-list">
+        <details class="module-row" data-search="src/cal_tables.blood  "><summary><span class="mod-file">src/cal_tables.blood</span><span class="mod-meta mod-hide-sm">150 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Internal or re-export module. Inspect full source on GitHub.</p><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/cal_tables.blood" rel="noopener">View src/cal_tables.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/datetime.blood pub fn is_leap_year(year: i32) -&gt; bool pub fn year_len(year: i32) -&gt; u16 pub fn days_in_month(year: i32, month: u8) -&gt; u8 pub fn days_from_ymd(year: i32, month: u8, day: u8) -&gt; i64 pub fn ymd_from_days(days: i64) -&gt; (i32, u8, u8) pub fn weekday_from_ymd(year: i32, month: u8, day: u8) -&gt; weekday pub struct datetime"><summary><span class="mod-file">src/datetime.blood</span><span class="mod-meta mod-hide-sm">446 LOC</span><span class="mod-meta mod-hide-sm">1 types</span><span class="mod-meta">6 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> DateTime</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> is_leap_year(year: <span class="tok-type">i32</span>) -&gt; <span class="tok-type">bool</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> year_len(year: <span class="tok-type">i32</span>) -&gt; <span class="tok-type">u16</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> days_in_month(year: <span class="tok-type">i32</span>, month: <span class="tok-type">u8</span>) -&gt; <span class="tok-type">u8</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> days_from_ymd(year: <span class="tok-type">i32</span>, month: <span class="tok-type">u8</span>, day: <span class="tok-type">u8</span>) -&gt; <span class="tok-type">i64</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> ymd_from_days(days: <span class="tok-type">i64</span>) -&gt; (<span class="tok-type">i32</span>, <span class="tok-type">u8</span>, <span class="tok-type">u8</span>)</li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> weekday_from_ymd(year: <span class="tok-type">i32</span>, month: <span class="tok-type">u8</span>, day: <span class="tok-type">u8</span>) -&gt; Weekday</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/datetime.blood" rel="noopener">View src/datetime.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/error.blood  pub enum parseerror pub enum validationerror pub enum rruleerror"><summary><span class="mod-file">src/error.blood</span><span class="mod-meta mod-hide-sm">149 LOC</span><span class="mod-meta mod-hide-sm">3 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> ParseError</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> ValidationError</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> RRuleError</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/error.blood" rel="noopener">View src/error.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/iter.blood  pub const max_iter_loop pub struct rruleresult pub struct rruleiter"><summary><span class="mod-file">src/iter.blood</span><span class="mod-meta mod-hide-sm">1319 LOC</span><span class="mod-meta mod-hide-sm">3 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> MAX_ITER_LOOP</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RRuleResult</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RRuleIter</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/iter.blood" rel="noopener">View src/iter.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/lib.blood pub fn parse_rule(s: str) -&gt; rrule fails pub fn parse_set(s: str) -&gt; rruleset fails "><summary><span class="mod-file">src/lib.blood</span><span class="mod-meta mod-hide-sm">15 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">2 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_rule(s: <span class="tok-type">str</span>) -&gt; RRule <span class="tok-kw">fails</span></li><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_set(s: <span class="tok-type">str</span>) -&gt; RRuleSet <span class="tok-kw">fails</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/lib.blood" rel="noopener">View src/lib.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/parser.blood pub fn parse_ical_datetime(dt: str, tz_opt: option&lt;tz&gt;, property: str) -&gt; datetime fails "><summary><span class="mod-file">src/parser.blood</span><span class="mod-meta mod-hide-sm">773 LOC</span><span class="mod-meta mod-hide-sm">0 types</span><span class="mod-meta">1 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> parse_ical_datetime(dt: <span class="tok-type">str</span>, tz_opt: <span class="tok-type">Option</span>&lt;Tz&gt;, property: <span class="tok-type">str</span>) -&gt; DateTime <span class="tok-kw">fails</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/parser.blood" rel="noopener">View src/parser.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/rrule.blood  pub struct rrule pub struct validatedrrule"><summary><span class="mod-file">src/rrule.blood</span><span class="mod-meta mod-hide-sm">260 LOC</span><span class="mod-meta mod-hide-sm">2 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RRule</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ValidatedRRule</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/rrule.blood" rel="noopener">View src/rrule.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/rruleset.blood  pub struct rruleset pub struct rrulesetiter"><summary><span class="mod-file">src/rruleset.blood</span><span class="mod-meta mod-hide-sm">675 LOC</span><span class="mod-meta mod-hide-sm">2 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RRuleSet</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> RRuleSetIter</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/rruleset.blood" rel="noopener">View src/rruleset.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/types.blood  pub enum frequency pub enum weekday pub enum nweekday pub struct timeofday"><summary><span class="mod-file">src/types.blood</span><span class="mod-meta mod-hide-sm">294 LOC</span><span class="mod-meta mod-hide-sm">4 types</span><span class="mod-meta">0 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> Frequency</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> Weekday</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> NWeekday</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> TimeOfDay</li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/types.blood" rel="noopener">View src/types.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/tz.blood pub fn format_offset_hhmm(offset_secs: i32) -&gt; str pub struct zoneinfo pub enum localresolve pub struct tz"><summary><span class="mod-file">src/tz.blood</span><span class="mod-meta mod-hide-sm">1602 LOC</span><span class="mod-meta mod-hide-sm">3 types</span><span class="mod-meta">1 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> ZoneInfo</li><li><span class="tok-kw">pub</span> <span class="tok-kw">enum</span> LocalResolve</li><li><span class="tok-kw">pub</span> <span class="tok-kw">struct</span> Tz</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> format_offset_hhmm(offset_secs: <span class="tok-type">i32</span>) -&gt; <span class="tok-type">str</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/tz.blood" rel="noopener">View src/tz.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/validator.blood pub fn validate_rrule(r: rrule, dt_start: datetime) -&gt; validatedrrule fails pub const min_year pub const max_year"><summary><span class="mod-file">src/validator.blood</span><span class="mod-meta mod-hide-sm">394 LOC</span><span class="mod-meta mod-hide-sm">2 types</span><span class="mod-meta">1 pub fn</span></summary><div class="mod-body"><p class="mod-group-label">Public types & constants</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> MIN_YEAR</li><li><span class="tok-kw">pub</span> <span class="tok-kw">const</span> MAX_YEAR</li></ul><p class="mod-group-label">Public functions</p><ul class="mod-sig-list"><li><span class="tok-kw">pub</span> <span class="tok-kw">fn</span> validate_rrule(r: RRule, dt_start: DateTime) -&gt; ValidatedRRule <span class="tok-kw">fails</span></li></ul><p style="margin:0.75rem 0 0;font-size:0.8125rem;"><a href="https://github.com/Blood-Libs/rrule/blob/main/src/validator.blood" rel="noopener">View src/validator.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/engine_rruleset_tests.blood test suite"><summary><span class="mod-file">src/engine_rruleset_tests.blood</span><span class="mod-meta mod-hide-sm">518 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/rrule/blob/main/src/engine_rruleset_tests.blood" rel="noopener">View src/engine_rruleset_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/parser_validation_tests.blood test suite"><summary><span class="mod-file">src/parser_validation_tests.blood</span><span class="mod-meta mod-hide-sm">201 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/rrule/blob/main/src/parser_validation_tests.blood" rel="noopener">View src/parser_validation_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/property_tests.blood test suite"><summary><span class="mod-file">src/property_tests.blood</span><span class="mod-meta mod-hide-sm">207 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/rrule/blob/main/src/property_tests.blood" rel="noopener">View src/property_tests.blood on GitHub</a></p></div></details><details class="module-row" data-search="src/rfc5545_tests.blood test suite"><summary><span class="mod-file">src/rfc5545_tests.blood</span><span class="mod-meta mod-hide-sm">508 LOC</span><span class="mod-meta mod-hide-sm">Test suite</span><span class="mod-meta">0 tests</span></summary><div class="mod-body"><p style="margin:0;font-size:0.8125rem;">Verification test file. <a href="https://github.com/Blood-Libs/rrule/blob/main/src/rfc5545_tests.blood" rel="noopener">View src/rfc5545_tests.blood on GitHub</a></p></div></details>
+      </div>
+    </section>
+
+      
+        <section class="section" id="changelog">
+          <h2>Changelog</h2>
+          <div class="prose"><p>All notable changes to <code>rrule</code> are documented in this file.</p>
+<p>The format follows <a href="https://keepachangelog.com/en/1.1.0/" rel="noopener">Keep a Changelog</a>, and this project adheres to <a href="https://semver.org/spec/v2.0.0.html" rel="noopener">Semantic Versioning</a>.</p>
+<h2 id="chg-020---2026-12-30">[0.2.0] - 2026-12-30<a class="heading-anchor" href="#chg-020---2026-12-30" aria-label="Link to section">#</a></h2>
+<h3 id="chg-performance">Performance<a class="heading-anchor" href="#chg-performance" aria-label="Link to section">#</a></h3>
+<ul><li><strong>Zero-allocation built-in IANA timezones (<code>src/tz.blood</code>)</strong>: replaced heap-allocated <code>Vec&lt;TzRegime&gt;</code> + repeated POSIX string parsing with a compact static <code>TzKind.Builtin(u8)</code> registry covering all historical and modern Northern/Southern hemisphere DST rules, eliminating per-occurrence heap clones on <code>DateTime</code>.</li><li><strong>Per-year DST transition cache (<code>TzYearCache</code>)</strong>: cached the active year&#x27;s spring-forward and fall-back boundaries inside <code>RRuleIter</code>, resolving lenient DST occurrences in 3–4 integer comparisons instead of recomputing 5-year POSIX transition tables per occurrence.</li><li><strong>O(log N) TZif local-time resolution</strong>: switched <code>tzif_resolve_local</code> to binary search over sorted transition timestamps and deferred <code>ZoneInfo</code> clones until matched.</li><li><strong>Zero-allocation <code>YearInfo</code> &amp; <code>MonthInfo</code> (<code>src/cal_tables.blood</code>, <code>src/iter.blood</code>)</strong>: replaced per-year <code>Vec</code> calendar masks with static lookup tables (<code>MONTH_MASK_*</code>, <code>MONTH_DAY_MASK_*</code>, <code>NEG_MONTH_DAY_ABS_*</code>, <code>WD_LUT</code>) and 48-byte <code>BitSet384</code> stack bitsets; added precomputed <code>RuleMasks</code> bitmasks, reusable <code>dayset</code>/<code>timeset</code> buffers, fast same-year calendar stepping, and <code>BYMONTH</code>/<code>BYEASTER</code> range narrowing.</li><li><strong>Single-rule <code>RRuleSet.all</code> fast path &amp; cached merge timestamps (<code>src/rruleset.blood</code>)</strong>: bypassed k-way merge overhead when <code>rrules.len() == 1 &amp;&amp; exrules.is_empty() &amp;&amp; rdates.is_empty()</code>, cached UTC timestamps alongside buffered occurrences across <code>RRuleIter</code> and <code>RRuleSetIter</code>, and pre-sized output vectors.</li><li><strong>Zero-split RFC 5545 parser fast paths (<code>src/parser.blood</code>, <code>src/validator.blood</code>)</strong>: added SIMD <code>std.bytes.find_byte</code> unfolding detection and single-pass <code>[u8]</code> scanning for rule parameters and comma-separated value lists without intermediate <code>Vec&lt;str&gt;</code> / <code>Vec&lt;KvEntry&gt;</code> allocations.</li></ul>
+<h3 id="chg-added">Added<a class="heading-anchor" href="#chg-added" aria-label="Link to section">#</a></h3>
+<ul><li>GitHub Actions CI workflow (<code>.github/workflows/ci.yml</code>) running <code>blood check</code>, VM + native test suites, <code>blood lint</code>, and purity audit (<code>caps: []</code>, <code>0 unsafe</code>).</li><li>Regression tests covering built-in historical &amp; Southern hemisphere DST transitions, single-rule <code>RRuleSet.all</code> fast-path parity (including DST gap deduplication, <code>EXDATE</code>, <code>with_after</code>/<code>with_before</code>, and <code>limit=0</code>), cross-year weekly boundaries, and single-pass parsing.</li></ul>
+<h2 id="chg-010---2026-12-29">[0.1.0] - 2026-12-29<a class="heading-anchor" href="#chg-010---2026-12-29" aria-label="Link to section">#</a></h2>
+<h3 id="chg-added-1">Added<a class="heading-anchor" href="#chg-added-1" aria-label="Link to section">#</a></h3>
+<ul><li>Initial pure-Blood RFC 5545 recurrence rule engine (<code>RRULE</code>, <code>EXRULE</code>, <code>RDATE</code>, <code>EXDATE</code>, <code>RRuleSet</code>) ported from <code>rrule-rs/rrule</code> with full POSIX TZ, RFC 8536/9636 TZif v1–v4, and built-in IANA timezone support (<code>caps: []</code>, zero <code>unsafe</code>, wasm32-compatible).</li></ul></div>
+        </section>
+
+      <section class="section" id="related">
+        <h2>Related Packages</h2>
+        <p class="section-lead">Category: Parsers &amp; Compilers. Topics: blood, blood-lang, icalendar, rfc5545, rrule, wasm32, zero-unsafe.</p>
+        <div class="related-grid"><a class="pkg-card" href="../calcard/"><div class="pkg-card-top"><span class="pkg-name">calcard</span><span class="pkg-ver">v0.1.0</span></div><p class="pkg-desc">RFC 5545 iCalendar and RFC 6350 vCard 3.0/4.0 streaming parser, builder, 75-octet UTF-8 folder, and jCal/jCard JSON bridge</p></a><a class="pkg-card" href="../minijinja/"><div class="pkg-card-top"><span class="pkg-name">minijinja</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Jinja2 template engine ported from mitsuhiko/minijinja</p></a><a class="pkg-card" href="../cel/"><div class="pkg-card-top"><span class="pkg-name">cel</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Google Common Expression Language (CEL) parser and evaluator</p></a><a class="pkg-card" href="../sqlparser/"><div class="pkg-card-top"><span class="pkg-name">sqlparser</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Multi-dialect SQL lexer, parser, AST, formatter, and analyzer</p></a><a class="pkg-card" href="../oxc-parser/"><div class="pkg-card-top"><span class="pkg-name">oxc-parser</span><span class="pkg-ver">v0.2.1</span></div><p class="pkg-desc">JS (ES2024), TypeScript, and JSX/TSX lexer, arena AST parser, ESTree JSON &amp; printer</p></a><a class="pkg-card" href="../xml-encoding/"><div class="pkg-card-top"><span class="pkg-name">xml-encoding</span><span class="pkg-ver">v0.2.0</span></div><p class="pkg-desc">Immutable XML 1.0 DOM + XPath 1.0 and WHATWG Encoding Standard (40 encodings + CJK)</p></a></div>
+        <nav class="pager" aria-label="Adjacent packages"><a href="../taffy/"><span class="pager-dir">Previous package</span><span class="pager-name">taffy</span></a><a class="next" href="../acp/"><span class="pager-dir">Next package</span><span class="pager-name">acp</span></a></nav>
+      </section>
+    </div>
+    
+  </main>
+  <footer class="site-footer">
+    <div class="container footer-inner">
+      <div>
+        <strong>Blood-Libs</strong>: pure Blood (<span class="mono">caps: []</span>, 0 unsafe, freestanding <span class="mono">wasm32-unknown-unknown</span>) libraries.
+        <br>Updated 2027-01-01. Package license: Apache-2.0.
+      </div>
+      <div class="footer-links">
+        <a href="../">Catalog</a>
+        <a href="../benchmarks/" >Benchmarks</a>
+        <a href="./llms.txt">llms.txt</a>
+        <a href="https://github.com/Blood-Libs" rel="noopener">GitHub Org</a>
+      </div>
+    </div>
+  </footer>
+  <script src="./app.js" defer></script>
+</body>
+</html>
